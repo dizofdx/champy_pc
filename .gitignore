@@ -1,0 +1,40 @@
+# Rust build outputs
+/target/
+**/target/
+
+# External runtime binaries (never commit binaries; fetched by SHA-256 in scripts/CI)
+/dist/
+/runtime/
+/build/
+*.exe
+*.dll
+*.sys
+*.msi
+*.pdb
+*.lib
+*.dat
+*.zip
+asset-hashes.json
+
+# Local runtime state, databases, secrets, logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+settings.json
+telemetry.json
+recovery-state.json
+config.runtime.json
+.env
+.env.*
+*secret*
+*token*
+*subscription*.txt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

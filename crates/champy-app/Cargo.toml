@@ -1,0 +1,27 @@
+[package]
+name = "champy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "champy"
+path = "src/main.rs"
+
+[dependencies]
+champy-core.workspace = true
+champy-win.workspace = true
+tokio.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tray-icon.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+image.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true

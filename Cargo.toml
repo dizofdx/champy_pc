@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/champy-core",
+    "crates/champy-win",
+    "crates/champy-service",
+    "crates/champy-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/dizofdx/champy_pc"
+authors = ["dizofdx"]
+
+[workspace.dependencies]
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+base64 = "0.23"
+url = "2.5"
+uuid = { version = "1.30", features = ["v4"] }
+sha2 = "0.11"
+hex = "0.4"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+directories = "6.0"
+rusqlite = { version = "0.44", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks", "charset", "http2"] }
+prost = "0.14"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.11"
+windows-sys = "0.61"
+windows-service = "0.8"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "links", "clipboard"] }
+egui = "0.38"
+tray-icon = "0.29"
+rfd = "0.18"
+arboard = "3.7"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+champy-core = { path = "crates/champy-core" }
+champy-win = { path = "crates/champy-win" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
