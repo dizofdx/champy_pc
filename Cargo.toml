@@ -11,8 +11,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/dizofdx/champy_pc"
-authors = ["dizofdx"]
 
 [workspace.dependencies]
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }

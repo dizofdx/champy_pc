@@ -72,7 +72,7 @@ pub fn restore_weak_host_send(backups: &[SavedWeakHostSend]) -> Vec<String> {
             // SetIpInterfaceEntry requires SitePrefixLength = 0 for IPv4 (matches Xray's setWeakHostSend).
             row.SitePrefixLength = 0;
         }
-        let rc = unsafe { SetIpInterfaceEntry(&row) };
+        let rc = unsafe { SetIpInterfaceEntry(&mut row) };
         if rc != 0 {
             warnings.push(format!(
                 "SetIpInterfaceEntry({}, family={}) returned {rc}",

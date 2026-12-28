@@ -51,7 +51,7 @@ pub fn list_adapters() -> Vec<NetworkAdapterInfo> {
             let a = &*ptr;
             let alias = pwstr_to_string(a.FriendlyName);
             let description = pwstr_to_string(a.Description);
-            let guid_str = format_guid(&a.AdapterName);
+            let guid_str = format_guid(a.AdapterName);
             let is_up = a.OperStatus == IfOperStatusUp;
             let has_default_gateway = !a.FirstGatewayAddress.is_null();
             let lower_desc = description.to_ascii_lowercase();
