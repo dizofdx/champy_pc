@@ -20,8 +20,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("champy_pc")
-            .with_inner_size([980.0, 650.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size([1060.0, 680.0])
+            .with_min_inner_size([880.0, 600.0])
             .with_visible(!start_minimized),
         ..Default::default()
     };
@@ -49,6 +49,21 @@ fn install_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "inter".to_owned());
+
+    // Expressive serif display font for Hero greeting (Windows built-in Georgia, Inter fallback)
+    let mut display_chain = Vec::new();
+    if let Ok(georgia_bytes) = std::fs::read(r"C:\Windows\Fonts\georgia.ttf") {
+        fonts.font_data.insert(
+            "georgia".to_owned(),
+            FontData::from_owned(georgia_bytes).into(),
+        );
+        display_chain.push("georgia".to_owned());
+    }
+    display_chain.push("inter".to_owned());
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), display_chain);
+
     ctx.set_fonts(fonts);
 }
 

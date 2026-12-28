@@ -336,6 +336,7 @@ impl Default for ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
+    Olive,
     Adaptive,
     Red,
     Orange,
@@ -352,28 +353,46 @@ pub enum Accent {
 
 impl Default for Accent {
     fn default() -> Self {
-        Self::Adaptive
+        Self::Olive
     }
 }
 
 impl Accent {
     pub const PRESETS: &'static [Accent] = &[
+        Self::Olive,
         Self::Adaptive,
-        Self::Sky,
-        Self::Blue,
-        Self::Indigo,
-        Self::Violet,
         Self::Red,
         Self::Orange,
         Self::Yellow,
         Self::Green,
+        Self::Sky,
+        Self::Blue,
+        Self::Indigo,
+        Self::Violet,
         Self::Mono,
         Self::Rainbow,
         Self::Custom,
     ];
 
+    /// OKLCH hue angles matching Chumpy's `chumpy-theme.css` (`112` = warm olive-sage).
+    pub fn oklch_hue(self) -> f32 {
+        match self {
+            Self::Olive => 112.0,
+            Self::Red => 25.0,
+            Self::Orange => 55.0,
+            Self::Yellow => 92.0,
+            Self::Green => 145.0,
+            Self::Sky | Self::Adaptive => 230.0,
+            Self::Blue => 255.0,
+            Self::Indigo => 282.0,
+            Self::Violet => 310.0,
+            Self::Mono | Self::Rainbow | Self::Custom => 112.0,
+        }
+    }
+
     pub fn hue(self) -> f32 {
         match self {
+            Self::Olive => 78.0,
             Self::Red => 4.0,
             Self::Orange => 30.0,
             Self::Yellow => 52.0,
@@ -382,7 +401,25 @@ impl Accent {
             Self::Blue => 217.0,
             Self::Indigo => 248.0,
             Self::Violet => 285.0,
-            Self::Mono | Self::Rainbow | Self::Custom => 211.0,
+            Self::Mono | Self::Rainbow | Self::Custom => 78.0,
+        }
+    }
+
+    pub fn label(self, ru: bool) -> &'static str {
+        match self {
+            Self::Olive => if ru { "Оливка" } else { "Olive" },
+            Self::Adaptive => if ru { "Windows" } else { "Windows" },
+            Self::Red => if ru { "Алый" } else { "Red" },
+            Self::Orange => if ru { "Янтарь" } else { "Orange" },
+            Self::Yellow => if ru { "Золото" } else { "Yellow" },
+            Self::Green => if ru { "Шалфей" } else { "Green" },
+            Self::Sky => if ru { "Небо" } else { "Sky" },
+            Self::Blue => if ru { "Синий" } else { "Blue" },
+            Self::Indigo => if ru { "Индиго" } else { "Indigo" },
+            Self::Violet => if ru { "Фиолет" } else { "Violet" },
+            Self::Mono => if ru { "Моно" } else { "Mono" },
+            Self::Rainbow => if ru { "Радуга" } else { "Rainbow" },
+            Self::Custom => if ru { "Свой" } else { "Custom" },
         }
     }
 }
@@ -506,8 +543,11 @@ impl Default for ConnectionSettings {
 #[serde(default)]
 pub struct UiSettings {
     pub theme_mode: ThemeMode,
+    pub amoled: bool,
     pub accent: Accent,
     pub custom_accent_hex: String,
+    pub wallpaper_path: Option<String>,
+    pub wallpaper_scrim: f32,
     pub language: UiLanguage,
     pub compact_server_list: bool,
     pub mask_addresses: bool,
@@ -517,9 +557,12 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
-            theme_mode: ThemeMode::Amoled,
-            accent: Accent::Adaptive,
-            custom_accent_hex: "#6FACED".to_string(),
+            theme_mode: ThemeMode::Dark,
+            amoled: false,
+            accent: Accent::Olive,
+            custom_accent_hex: "#C8DA9B".to_string(),
+            wallpaper_path: None,
+            wallpaper_scrim: 0.62,
             language: UiLanguage::Ru,
             compact_server_list: false,
             mask_addresses: false,

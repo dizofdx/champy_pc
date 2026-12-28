@@ -59,6 +59,7 @@ pub struct SharedState {
     pub tunnel_state: TunnelState,
     pub active_mode: Option<TunnelMode>,
     pub active_profile_id: Option<String>,
+    pub connected_at_ms: Option<i64>,
     pub telemetry: WidgetTelemetry,
     pub subscriptions: Vec<Subscription>,
     pub profiles: Vec<Profile>,
@@ -126,6 +127,7 @@ impl BackendHandle {
             tunnel_state: TunnelState::Down,
             active_mode: None,
             active_profile_id: None,
+            connected_at_ms: None,
             telemetry,
             subscriptions: Vec::new(),
             profiles: Vec::new(),
@@ -771,6 +773,7 @@ async fn start_active(
         s.tunnel_state = TunnelState::Up;
         s.active_mode = active.as_ref().map(|a| a.mode);
         s.active_profile_id = active.as_ref().map(|a| a.profile_id.clone());
+        s.connected_at_ms = Some(now_millis());
         s.telemetry.patch_ping(Some(PING_MEASURING), now_millis());
     }
 
@@ -832,6 +835,7 @@ fn stop_active(
         s.tunnel_state = TunnelState::Down;
         s.active_mode = None;
         s.active_profile_id = None;
+        s.connected_at_ms = None;
         s.telemetry.reset(now_millis());
         let _ = paths.save_telemetry(&s.telemetry);
     }
@@ -842,6 +846,7 @@ fn set_down_error(shared: &Arc<Mutex<SharedState>>, msg: String) {
         s.tunnel_state = TunnelState::Down;
         s.active_mode = None;
         s.active_profile_id = None;
+        s.connected_at_ms = None;
         s.error_banner = Some(msg);
     }
 }
