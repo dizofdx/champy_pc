@@ -146,7 +146,9 @@ pub fn build_full(
     outbounds.push(json!({
         "tag": DIRECT_TAG,
         "protocol": "freedom",
-        "settings": { "domainStrategy": "UseIP" }
+        "streamSettings": {
+            "sockopt": { "domainStrategy": "UseIP" }
+        }
     }));
     outbounds.push(json!({
         "tag": BLOCK_TAG,
@@ -296,7 +298,6 @@ pub fn build_outbound(profile: &Profile, tag: &str) -> Result<Value, ConfigBuild
             ob.insert("streamSettings".to_string(), stream);
         }
     }
-    ob.insert("mux".to_string(), json!({ "enabled": false }));
     Ok(Value::Object(ob))
 }
 

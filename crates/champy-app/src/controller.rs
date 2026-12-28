@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[allow(dead_code)]
 pub enum BackendCmd {
     ToggleConnect,
     Connect,
@@ -77,6 +78,7 @@ pub struct SharedState {
     pub filtered_virtual_count: usize,
     pub pending_auto_switch: Option<EffectiveNetwork>,
     pub assets_dir: PathBuf,
+    #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
 

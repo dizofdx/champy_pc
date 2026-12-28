@@ -345,7 +345,7 @@ impl TunState {
     }
 
     fn handle_xray_api(&self, args: &[String]) -> ServiceResponse {
-        let Some(xray) = &self.xray else {
+        let Some(_xray) = &self.xray else {
             return ServiceResponse::Error {
                 message: "TUN is not running".to_string(),
             };
@@ -383,10 +383,13 @@ impl TunState {
             ),
             ServiceRequest::GetStatus => {
                 let (running, pid, api_port, uptime_secs) = match self.xray.as_mut() {
-                    Some(p) if p.is_running() => (true, Some(p.pid()), Some(p.api_port), p.uptime_secs()),
-                    Some(_) => {
-                        self.stop_tun();
-                        (false, None, None, 0)
+                    Some(p) => {
+                        if p.is_running() {
+                            (true, Some(p.pid()), Some(p.api_port), p.uptime_secs())
+                        } else {
+                            self.stop_tun();
+                            (false, None, None, 0)
+                        }
                     }
                     None => (false, None, None, 0),
                 };

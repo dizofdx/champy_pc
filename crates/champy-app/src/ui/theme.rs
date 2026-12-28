@@ -192,7 +192,8 @@ impl M3Palette {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.window_margin = egui::Margin::same(14);
-        ctx.set_style(style);
+        ctx.set_theme(if self.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+        ctx.set_global_style(style);
     }
 
     pub fn bento_frame(&self, fill: Color32) -> egui::Frame {

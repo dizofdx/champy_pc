@@ -13,7 +13,7 @@ use champy_core::storage::filter_and_sort_profiles;
 use champy_core::sub_headers::format_subscription_info;
 use champy_win::elevation::ServiceInstallState;
 use egui::{
-    Align, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
+    Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId,
 };
 use std::collections::HashMap;
@@ -221,7 +221,7 @@ impl ChampyApp {
         // Expressive animation factor for connect orb
         let anim_speed = if st.settings.ui.slow_animations { 0.45 } else { 0.18 };
         let conn_t = ctx.animate_bool_with_time(
-            egui::Id::new("connect_orb_anim"),
+            egui::Id::unique("connect_orb_anim"),
             up,
             anim_speed,
         );
@@ -1094,8 +1094,9 @@ impl ChampyApp {
             builder = builder.with_position([x, y]);
         }
 
-        ctx.show_viewport_immediate(ViewportId::from_hash_of("mini_widget"), builder, |wctx, _class| {
-            p.apply_to_ctx(wctx);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("mini_widget"), builder, |wui, _class| {
+            let wctx = wui.ctx().clone();
+            p.apply_to_ctx(&wctx);
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -1104,9 +1105,9 @@ impl ChampyApp {
                         .stroke(Stroke::new(1.2, p.outline))
                         .inner_margin(egui::Margin::same(12)),
                 )
-                .show(wctx, |ui| {
+                .show(wui, |ui| {
                     // Drag widget anywhere on header
-                    let drag_resp = ui.interact(ui.max_rect(), egui::Id::new("wgt_drag"), Sense::drag());
+                    let drag_resp = ui.interact(ui.max_rect(), egui::Id::unique("wgt_drag"), Sense::drag());
                     if drag_resp.drag_started() {
                         wctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
@@ -1211,11 +1212,10 @@ impl ChampyApp {
 }
 
 impl eframe::App for ChampyApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut snap = self.backend.shared.lock().unwrap().clone();
         self.drain_tray(ctx, &mut snap);
 
-        // Close-to-tray interception
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if snap.settings.connection.close_to_tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1226,6 +1226,11 @@ impl eframe::App for ChampyApp {
                 self.backend.send(BackendCmd::Shutdown);
             }
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let snap = self.backend.shared.lock().unwrap().clone();
 
         let widget_on = snap.settings.connection.mini_widget_enabled;
         self.backend.send(BackendCmd::SetUiVisibility {
@@ -1239,22 +1244,22 @@ impl eframe::App for ChampyApp {
             snap.windows_accent,
             ctx.input(|i| i.time),
         );
-        palette.apply_to_ctx(ctx);
+        palette.apply_to_ctx(&ctx);
 
         if snap.settings.ui.accent == Accent::Rainbow {
             ctx.request_repaint_after(std::time::Duration::from_millis(66));
         }
 
         if self.show_main_window {
-            egui::SidePanel::left("nav_rail")
+            egui::Panel::left("nav_rail")
                 .resizable(false)
-                .exact_width(184.0)
+                .exact_size(184.0)
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface_lowest)
                         .inner_margin(egui::Margin::symmetric(12, 12)),
                 )
-                .show(ctx, |ui| {
+                .show(ui, |ui| {
                     self.render_nav(ui, &palette, snap.settings.ui.language, &snap);
                 });
 
@@ -1264,7 +1269,7 @@ impl eframe::App for ChampyApp {
                         .fill(palette.background)
                         .inner_margin(egui::Margin::same(16)),
                 )
-                .show(ctx, |ui| {
+                .show(ui, |ui| {
                     if let Some(err) = snap.error_banner.clone() {
                         egui::Frame::new()
                             .fill(palette.red.linear_multiply(0.18))
@@ -1305,7 +1310,7 @@ impl eframe::App for ChampyApp {
                     }
 
                     match self.tab {
-                        Tab::Home => self.render_home(ui, ctx, &palette, &snap),
+                        Tab::Home => self.render_home(ui, &ctx, &palette, &snap),
                         Tab::Servers => self.render_servers(ui, &palette, &snap),
                         Tab::Routing => self.render_routing(ui, &palette, &snap),
                         Tab::NetworkSettings => self.render_network_settings(ui, &palette, &snap),
@@ -1314,14 +1319,14 @@ impl eframe::App for ChampyApp {
                 });
 
             if self.show_import_modal {
-                self.render_import_modal(ctx, &snap);
+                self.render_import_modal(&ctx, &snap);
             }
         }
 
         // Secondary frameless/topmost mini-widget viewport is ONLY emitted when enabled
         // (closing it completely destroys the viewport — zero hidden window overhead).
         if widget_on && !self.quitting {
-            self.render_mini_widget(ctx, &palette, &snap);
+            self.render_mini_widget(&ctx, &palette, &snap);
         }
     }
 }
