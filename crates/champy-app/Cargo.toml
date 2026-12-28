@@ -19,6 +19,7 @@ rfd.workspace = true
 arboard.workspace = true
 image.workspace = true
 reqwest.workspace = true
+url.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true

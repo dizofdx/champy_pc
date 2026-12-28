@@ -21,6 +21,11 @@ pub enum Icon {
     Sort,
     Image,
     Close,
+    Ban,
+    Phone,
+    Edit,
+    Check,
+    ChevronDown,
 }
 
 /// Paints crisp minimalist rounded vector icons directly via `egui::Painter`
@@ -216,6 +221,57 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Close => {
             p.line_segment([pos2(c.x - s * 0.48, c.y - s * 0.48), pos2(c.x + s * 0.48, c.y + s * 0.48)], st);
             p.line_segment([pos2(c.x + s * 0.48, c.y - s * 0.48), pos2(c.x - s * 0.48, c.y + s * 0.48)], st);
+        }
+        Icon::Ban => {
+            let r = s * 0.68;
+            p.circle_stroke(c, r, st);
+            let d = r * 0.707;
+            p.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], st);
+        }
+        Icon::Phone => {
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.46, c.y - s * 0.72),
+                pos2(c.x + s * 0.46, c.y + s * 0.72),
+            );
+            p.rect_stroke(body, 2.5, st, StrokeKind::Middle);
+            p.line_segment(
+                [pos2(c.x - s * 0.16, c.y + s * 0.48), pos2(c.x + s * 0.16, c.y + s * 0.48)],
+                Stroke::new(sw * 0.9, color),
+            );
+        }
+        Icon::Edit => {
+            // Vertical pill-style pencil matching Chumpy's edit icons
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.18, c.y - s * 0.56),
+                pos2(c.x + s * 0.18, c.y + s * 0.34),
+            );
+            p.rect_stroke(body, 1.0, st, StrokeKind::Middle);
+            let tip = vec![
+                pos2(c.x - s * 0.18, c.y + s * 0.34),
+                pos2(c.x, c.y + s * 0.68),
+                pos2(c.x + s * 0.18, c.y + s * 0.34),
+            ];
+            p.add(Shape::line(tip, st));
+        }
+        Icon::Check => {
+            p.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.56, c.y + s * 0.04),
+                    pos2(c.x - s * 0.14, c.y + s * 0.46),
+                    pos2(c.x + s * 0.60, c.y - s * 0.42),
+                ],
+                st,
+            ));
+        }
+        Icon::ChevronDown => {
+            p.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.48, c.y - s * 0.22),
+                    pos2(c.x, c.y + s * 0.28),
+                    pos2(c.x + s * 0.48, c.y - s * 0.22),
+                ],
+                st,
+            ));
         }
     }
 }

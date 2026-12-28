@@ -4,12 +4,18 @@ use champy_core::auto_switch::{
 use champy_core::ipc::{ServiceRequest, ServiceResponse, DEFAULT_SERVICE_NAME, DEFAULT_SERVICE_PIPE};
 use champy_core::link_utils::{now_millis, redact_config_json, redact_url};
 use champy_core::model::{
-    AppSettings, Profile, RecoveryState, SpoofMode, Subscription, TunnelMode, TunnelState,
+    AppSettings, Profile, RecoveryState, Subscription, TunnelMode, TunnelState, UiLanguage,
     WidgetTelemetry, BULK_PING_CONCURRENCY, CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING,
     REGULAR_PING_CONCURRENCY, STANDALONE_SUBSCRIPTION_ID, WIDGET_SPEED_INTERVAL_MS,
 };
-use champy_core::parsers::subscription::{is_nested_subscription_url, parse as parse_subscription_body};
+use champy_core::parsers::subscription::{
+    decode_body, is_nested_subscription_url, parse as parse_subscription_body,
+};
 use champy_core::ping::{measure_delay_via_http_proxy, run_bounded_probes};
+use champy_core::spoof::{
+    normalize_subscription_url, should_keep_spoof_headers_on_redirect, SpoofSettings,
+    MAX_SUBSCRIPTION_BODY_BYTES, MAX_SUBSCRIPTION_REDIRECTS, NATIVE_USER_AGENT,
+};
 use champy_core::stats_client::{SpeedTracker, XrayStatsClient};
 use champy_core::storage::{resolve_balancer_members, AppPaths, Repository};
 use champy_core::sub_headers;
@@ -38,6 +44,7 @@ pub enum BackendCmd {
     Disconnect,
     SelectProfile(String),
     SaveSettings(AppSettings),
+    RegenerateSpoofIdentity,
     ImportSubscription { name: String, url: String },
     RefreshSubscription(String),
     DeleteSubscription(String),
@@ -120,6 +127,11 @@ impl BackendHandle {
             if sub_id.is_empty() {
                 settings.connection.selected_subscription_id = STANDALONE_SUBSCRIPTION_ID.to_string();
             }
+        }
+        let spoof_changed = settings.connection.spoof.ensure_identity(settings.ui.language);
+        settings.connection.spoof_mode = settings.connection.spoof.mode;
+        if spoof_changed {
+            let _ = paths.save_settings(&settings);
         }
         let telemetry = paths.load_telemetry();
         let shared = Arc::new(Mutex::new(SharedState {
@@ -242,7 +254,7 @@ async fn worker_loop(
                         main_visible = mv;
                         widget_visible = wv;
                     }
-                    BackendCmd::SaveSettings(new_settings) => {
+                    BackendCmd::SaveSettings(mut new_settings) => {
                         let autostart_changed = {
                             let old = shared.lock().map(|s| s.settings.connection.autostart_windows).unwrap_or(false);
                             old != new_settings.connection.autostart_windows
@@ -252,9 +264,34 @@ async fn worker_loop(
                                 let _ = set_autostart(new_settings.connection.autostart_windows, &exe);
                             }
                         }
+                        new_settings.connection.spoof.ensure_identity(new_settings.ui.language);
+                        new_settings.connection.spoof_mode = new_settings.connection.spoof.mode;
                         let _ = paths.save_settings(&new_settings);
                         if let Ok(mut s) = shared.lock() {
                             s.settings = new_settings;
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::RegenerateSpoofIdentity => {
+                        let mode_summary = if let Ok(mut s) = shared.lock() {
+                            s.settings.connection.spoof.regenerate_identity();
+                            s.settings.connection.spoof_mode = s.settings.connection.spoof.mode;
+                            let _ = paths.save_settings(&s.settings);
+                            let ru = s.settings.ui.language == UiLanguage::Ru;
+                            s.status_toast = Some(
+                                if ru {
+                                    "Личность маскировки обновлена"
+                                } else {
+                                    "Spoof identity regenerated"
+                                }
+                                .to_string(),
+                            );
+                            s.settings.connection.spoof.log_summary()
+                        } else {
+                            String::new()
+                        };
+                        if !mode_summary.is_empty() {
+                            push_log(format!("[sub] Identity regenerated ({mode_summary})"));
                         }
                         ctx.request_repaint();
                     }
@@ -298,9 +335,12 @@ async fn worker_loop(
                         ctx.request_repaint();
                     }
                     BackendCmd::ImportSubscription { name, url } => {
-                        let spoof = shared.lock().map(|s| s.settings.connection.spoof_mode).unwrap_or(SpoofMode::Happ);
-                        push_log(format!("[sub] Fetching {}", redact_url(&url)));
-                        match fetch_subscription(&url, spoof, 0).await {
+                        let spoof = shared
+                            .lock()
+                            .map(|s| s.settings.connection.spoof.clone())
+                            .unwrap_or_default();
+                        push_log(format!("[sub] Fetching {} ({})", redact_url(&url), spoof.log_summary()));
+                        match fetch_subscription(&url, &spoof, 0).await {
                             Ok((meta, parsed)) => {
                                 let sub_id = uuid::Uuid::new_v4().to_string();
                                 let sub_name = if !name.trim().is_empty() {
@@ -345,12 +385,15 @@ async fn worker_loop(
                         ctx.request_repaint();
                     }
                     BackendCmd::RefreshSubscription(sub_id) => {
-                        let spoof = shared.lock().map(|s| s.settings.connection.spoof_mode).unwrap_or(SpoofMode::Happ);
+                        let spoof = shared
+                            .lock()
+                            .map(|s| s.settings.connection.spoof.clone())
+                            .unwrap_or_default();
                         let sub_opt = repo.list_subscriptions().ok().and_then(|v| v.into_iter().find(|s| s.id == sub_id));
                         if let Some(mut sub) = sub_opt {
                             let plain_url = unprotect_string(&sub.url);
-                            push_log(format!("[sub] Refreshing {}", redact_url(&plain_url)));
-                            match fetch_subscription(&plain_url, spoof, 0).await {
+                            push_log(format!("[sub] Refreshing {} ({})", redact_url(&plain_url), spoof.log_summary()));
+                            match fetch_subscription(&plain_url, &spoof, 0).await {
                                 Ok((meta, parsed)) => {
                                     if let Some(t) = meta.title {
                                         if sub.name.is_empty() { sub.name = t; }
@@ -879,31 +922,73 @@ fn pick_free_port(preferred: u16) -> u16 {
 }
 
 async fn fetch_subscription(
-    url: &str,
-    spoof: SpoofMode,
+    raw_url: &str,
+    spoof: &SpoofSettings,
     depth: u8,
 ) -> Result<(sub_headers::SubscriptionMetadata, Vec<Profile>), String> {
     if depth > 2 {
         return Err("Слишком глубокая вложенность подписок".to_string());
     }
-    let ua = match spoof {
-        SpoofMode::Happ => "Happ/2.4.0 Windows",
-        SpoofMode::Incy => "INCY/1.5.0 Windows",
-        SpoofMode::Off => "champy_pc/0.1.0",
-    };
+    let normalized = normalize_subscription_url(raw_url);
+    let origin_url = url::Url::parse(&normalized)
+        .map_err(|e| format!("Некорректный URL подписки: {e}"))?;
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return Err("Подписка должна использовать схему http:// или https://".to_string());
+    }
+
+    // Disable automatic redirects so sensitive spoof headers (`x-hwid`, `X-Device-ID`,
+    // and `user_id`-bearing UA) are kept on panel/same-site redirects but stripped on
+    // redirects to unrelated third-party hosts.
     let client = reqwest::Client::builder()
-        .user_agent(ua)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
-        .get(url.trim())
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Сервер подписки вернул HTTP {}", resp.status()));
+
+    let spoof_headers = spoof.build_headers(env!("CARGO_PKG_VERSION"));
+    let mut current_url = origin_url.clone();
+    let mut resp = None;
+    for hop in 0..=MAX_SUBSCRIPTION_REDIRECTS {
+        let mut req = client.get(current_url.clone());
+        let keep_spoof = should_keep_spoof_headers_on_redirect(&origin_url, &current_url);
+        if keep_spoof {
+            for (name, value) in &spoof_headers {
+                req = req.header(name.as_str(), value.as_str());
+            }
+        } else {
+            req = req
+                .header("User-Agent", NATIVE_USER_AGENT)
+                .header("Accept", "*/*");
+        }
+        let r = req
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+        let status = r.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_SUBSCRIPTION_REDIRECTS {
+                return Err("Слишком много перенаправлений при загрузке подписки".to_string());
+            }
+            let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                return Err(format!("Сервер вернул HTTP {status} без заголовка Location"));
+            };
+            let next = current_url
+                .join(loc.trim())
+                .map_err(|e| format!("Некорректный адрес перенаправления: {e}"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err("Небезопасная схема перенаправления".to_string());
+            }
+            current_url = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("Сервер подписки вернул HTTP {status}"));
+        }
+        resp = Some(r);
+        break;
     }
+
+    let mut resp = resp.ok_or_else(|| "Пустой ответ от сервера подписки".to_string())?;
     let mut header_map: HashMap<String, Vec<String>> = HashMap::new();
     for (k, v) in resp.headers() {
         if let Ok(vs) = v.to_str() {
@@ -913,15 +998,28 @@ async fn fetch_subscription(
                 .push(vs.to_string());
         }
     }
-    let body = resp
-        .text()
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
-    let meta = sub_headers::parse_response(&header_map, &body);
-    if let Some(nested) = is_nested_subscription_url(&body) {
+        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BODY_BYTES {
+            return Err("Ответ подписки превышает лимит 8 МБ".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    if body.trim().is_empty() {
+        return Err("Пустой ответ от сервера подписки".to_string());
+    }
+    let decoded = decode_body(&body);
+    let meta = sub_headers::parse_response(&header_map, &decoded);
+    if let Some(nested) = is_nested_subscription_url(&decoded) {
         return Box::pin(fetch_subscription(&nested, spoof, depth + 1)).await;
     }
-    let profiles = parse_subscription_body(&body);
+    let profiles = parse_subscription_body(&decoded);
     if profiles.is_empty() {
         return Err("Подписка не содержит поддерживаемых конфигов".to_string());
     }

@@ -1,3 +1,4 @@
+use crate::spoof::SpoofSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -487,6 +488,7 @@ pub struct ConnectionSettings {
     pub auto_ping_on_start: bool,
     pub delay_test_url: String,
     pub spoof_mode: SpoofMode,
+    pub spoof: SpoofSettings,
     pub network_auto_switch_enabled: bool,
     pub wifi_profile_id: Option<String>,
     pub ethernet_profile_id: Option<String>,
@@ -523,6 +525,7 @@ impl Default for ConnectionSettings {
             auto_ping_on_start: false,
             delay_test_url: DEFAULT_TEST_URL.to_string(),
             spoof_mode: SpoofMode::Happ,
+            spoof: SpoofSettings::default(),
             network_auto_switch_enabled: false,
             wifi_profile_id: None,
             ethernet_profile_id: None,

@@ -10,6 +10,7 @@ use champy_core::model::{
     RoutingMode, ServersSort, SpoofMode, Subscription, ThemeMode, TunnelMode, TunnelState,
     UiLanguage, WfpLeakPreset, PING_FAILED, PING_MEASURING, STANDALONE_SUBSCRIPTION_ID,
 };
+use champy_core::spoof::SpoofField;
 use champy_core::storage::filter_and_sort_profiles;
 use champy_core::sub_headers::format_subscription_info;
 use champy_win::elevation::ServiceInstallState;
@@ -58,6 +59,10 @@ pub struct ChampyApp {
     pub new_custom_block: String,
     pub new_custom_direct: String,
     pub new_custom_proxy: String,
+    pub spoof_expanded: bool,
+    pub editing_spoof_field: Option<SpoofField>,
+    pub spoof_edit_buf: String,
+    pub spoof_edit_focus_pending: bool,
     pub show_main_window: bool,
     pub quitting: bool,
     pub tray_rx: std::sync::mpsc::Receiver<TrayAction>,
@@ -91,6 +96,10 @@ impl ChampyApp {
             new_custom_block: String::new(),
             new_custom_direct: String::new(),
             new_custom_proxy: String::new(),
+            spoof_expanded: false,
+            editing_spoof_field: None,
+            spoof_edit_buf: String::new(),
+            spoof_edit_focus_pending: false,
             show_main_window: !start_minimized,
             quitting: false,
             tray_rx,
@@ -1257,12 +1266,17 @@ impl ChampyApp {
         }
     }
 
+
     fn render_network_settings(&mut self, ui: &mut egui::Ui, p: &M3Palette, st: &SharedState) {
         let ru = st.settings.ui.language == UiLanguage::Ru;
         let mut s = st.settings.clone();
         let mut changed = false;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Spoofer (Happ / INCY / Off) — Chumpy M3 Expressive segmented card stack
+            self.render_spoofer_section(ui, p, &mut s, &mut changed, ru);
+            ui.add_space(14.0);
+
             // Auto-switch (#expiemember)
             p.tonal_card(p.surface, 24, 18).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1438,16 +1452,6 @@ impl ChampyApp {
                 changed |= ui.checkbox(&mut s.connection.close_to_tray, if ru { "Сворачивать в трей при закрытии" } else { "Minimize to tray on close" }).changed();
                 changed |= ui.checkbox(&mut s.connection.autostart_windows, if ru { "Автозапуск с Windows" } else { "Start with Windows" }).changed();
                 changed |= ui.checkbox(&mut s.connection.mini_widget_enabled, if ru { "Окно мини-виджета поверх всех окон" } else { "Always-on-top mini-widget" }).changed();
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Spoof UA:");
-                    for (m, lbl) in [(SpoofMode::Happ, "Happ"), (SpoofMode::Incy, "INCY"), (SpoofMode::Off, "Off")] {
-                        if tonal_chip_selectable(ui, p, s.connection.spoof_mode == m, lbl).clicked() {
-                            s.connection.spoof_mode = m;
-                            changed = true;
-                        }
-                    }
-                });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Delay URL:");
@@ -1485,6 +1489,358 @@ impl ChampyApp {
         if changed {
             self.backend.send(BackendCmd::SaveSettings(s));
         }
+    }
+
+    fn render_spoofer_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &M3Palette,
+        s: &mut AppSettings,
+        changed: &mut bool,
+        ru: bool,
+    ) {
+        let seg_frame = |first: bool, last: bool| -> egui::Frame {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius {
+                    nw: if first { 24 } else { 6 },
+                    ne: if first { 24 } else { 6 },
+                    sw: if last { 24 } else { 6 },
+                    se: if last { 24 } else { 6 },
+                })
+                .inner_margin(egui::Margin::symmetric(18, 14))
+        };
+
+        let mode = s.connection.spoof.mode;
+        let subtitle = match mode {
+            SpoofMode::Happ => if ru { "Маскировка под Happ" } else { "Spoofing as Happ" },
+            SpoofMode::Incy => if ru { "Маскировка под INCY" } else { "Spoofing as INCY" },
+            SpoofMode::Off => if ru { "Выключено" } else { "Off" },
+        };
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+
+            // 1. Header card: "Спуффер" + [H] [INCY] [⊘]
+            seg_frame(true, false).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if ru { "Спуффер" } else { "Spoofer" })
+                                .size(15.0)
+                                .strong()
+                                .color(p.on_surface),
+                        );
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(12.0)
+                                .color(p.on_surface_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        // Right-to-left order: [⊘] [INCY] [H]
+                        if spoof_ban_btn(ui, p, mode == SpoofMode::Off, if ru { "Выключить спуффер" } else { "Disable spoofer" }).clicked() {
+                            s.connection.spoof.mode = SpoofMode::Off;
+                            s.connection.spoof_mode = SpoofMode::Off;
+                            self.editing_spoof_field = None;
+                            *changed = true;
+                        }
+                        if spoof_text_btn(ui, p, mode == SpoofMode::Incy, "INCY", 54.0, if ru { "Маскировка под INCY" } else { "Spoof as INCY" }).clicked() {
+                            s.connection.spoof.mode = SpoofMode::Incy;
+                            s.connection.spoof_mode = SpoofMode::Incy;
+                            self.editing_spoof_field = None;
+                            *changed = true;
+                        }
+                        if spoof_happ_btn(ui, p, mode == SpoofMode::Happ, if ru { "Маскировка под Happ" } else { "Spoof as Happ" }).clicked() {
+                            s.connection.spoof.mode = SpoofMode::Happ;
+                            s.connection.spoof_mode = SpoofMode::Happ;
+                            self.editing_spoof_field = None;
+                            *changed = true;
+                        }
+                    });
+                });
+            });
+
+            // 2. Expandable drawer toggle: "Изменить данные маскировки"
+            let toggle_resp = seg_frame(false, !self.spoof_expanded).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if ru {
+                            "Изменить данные маскировки"
+                        } else {
+                            "Edit spoof fingerprint"
+                        })
+                        .size(13.5)
+                        .color(p.on_surface),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(11), p.surface_high);
+                        let icon = if self.spoof_expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(r.center(), Vec2::splat(16.0)),
+                            icon,
+                            p.on_surface_muted,
+                        );
+                    });
+                });
+            });
+            if toggle_resp.response.interact(Sense::click()).clicked() {
+                self.spoof_expanded = !self.spoof_expanded;
+                if !self.spoof_expanded {
+                    self.editing_spoof_field = None;
+                }
+            }
+
+            if !self.spoof_expanded {
+                return;
+            }
+
+            // 3. "Отправлять HWID" toggle row
+            seg_frame(false, false).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if ru { "Отправлять HWID" } else { "Send HWID" })
+                                .size(13.5)
+                                .strong()
+                                .color(p.on_surface),
+                        );
+                        ui.label(
+                            RichText::new(if ru {
+                                "Передавать идентификатор устройства при подмене клиента"
+                            } else {
+                                "Send device identifier (x-hwid / X-Device-ID) when spoofing"
+                            })
+                            .size(11.5)
+                            .color(p.on_surface_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let active = s.connection.spoof.send_hwid;
+                        let bg = if active { p.primary } else { p.surface_high };
+                        let hbg = if active { p.primary_hover } else { p.surface_highest };
+                        let fg = if active { p.on_primary } else { p.on_surface_muted };
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 36.0), Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(12),
+                            if resp.hovered() { hbg } else { bg },
+                        );
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+                            Icon::Phone,
+                            fg,
+                        );
+                        if resp
+                            .on_hover_text(if active {
+                                if ru { "HWID отправляется" } else { "HWID enabled" }
+                            } else if ru {
+                                "HWID скрыт"
+                            } else {
+                                "HWID disabled"
+                            })
+                            .clicked()
+                        {
+                            s.connection.spoof.send_hwid = !active;
+                            *changed = true;
+                        }
+                    });
+                });
+            });
+
+            // 4. "Пересоздать личность" + Android/Windows quick presets
+            seg_frame(false, false).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if ru {
+                                "Пересоздать личность"
+                            } else {
+                                "Regenerate identity"
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(p.on_surface),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            let is_android = s.connection.spoof.os_name.eq_ignore_ascii_case("Android");
+                            let is_win = s.connection.spoof.os_name.eq_ignore_ascii_case("Windows");
+                            if tonal_chip_selectable(ui, p, is_android, "Android").clicked() {
+                                s.connection.spoof.apply_android_preset();
+                                self.editing_spoof_field = None;
+                                *changed = true;
+                            }
+                            if tonal_chip_selectable(ui, p, is_win, "Windows").clicked() {
+                                s.connection.spoof.apply_windows_preset();
+                                self.editing_spoof_field = None;
+                                *changed = true;
+                            }
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_square_btn(
+                            ui,
+                            Icon::Refresh,
+                            p.surface_high,
+                            p.surface_highest,
+                            p.on_surface,
+                            40.0,
+                            if ru {
+                                "Сгенерировать новые ID пользователя и HWID"
+                            } else {
+                                "Generate new random user ID and HWID"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.editing_spoof_field = None;
+                            self.backend.send(BackendCmd::RegenerateSpoofIdentity);
+                        }
+                    });
+                });
+            });
+
+            // 5. 7 editable fingerprint rows matching Chumpy Android screenshots
+            let version_label = match mode {
+                SpoofMode::Incy => if ru { "Версия приложения (INCY)" } else { "App version (INCY)" },
+                SpoofMode::Happ => if ru { "Версия приложения (Happ)" } else { "App version (Happ)" },
+                SpoofMode::Off => if ru { "Версия приложения" } else { "App version" },
+            };
+            let fields = [
+                (SpoofField::AppVersion, version_label),
+                (SpoofField::Language, if ru { "Язык" } else { "Language" }),
+                (SpoofField::OsName, if ru { "ОС" } else { "OS" }),
+                (SpoofField::OsVersion, if ru { "Версия ОС" } else { "OS version" }),
+                (SpoofField::DeviceModel, if ru { "Модель устройства" } else { "Device model" }),
+                (SpoofField::UserId, if ru { "ID пользователя" } else { "User ID" }),
+                (SpoofField::Hwid, "HWID"),
+            ];
+
+            for (idx, (field, label)) in fields.iter().enumerate() {
+                let is_last = idx + 1 == fields.len();
+                let is_editing = self.editing_spoof_field == Some(*field);
+                let current_val = s.connection.spoof.field_value(*field).to_string();
+
+                seg_frame(false, is_last).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if is_editing {
+                        ui.horizontal(|ui| {
+                            let edit_w = (ui.available_width() - 86.0).max(140.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.spoof_edit_buf)
+                                    .desired_width(edit_w),
+                            );
+                            if self.spoof_edit_focus_pending {
+                                resp.request_focus();
+                                self.spoof_edit_focus_pending = false;
+                            }
+                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                            if enter
+                                || icon_square_btn(
+                                    ui,
+                                    Icon::Check,
+                                    p.primary,
+                                    p.primary_hover,
+                                    p.on_primary,
+                                    32.0,
+                                    if ru { "Сохранить" } else { "Save" },
+                                )
+                                .clicked()
+                            {
+                                s.connection.spoof.set_field(*field, &self.spoof_edit_buf);
+                                self.editing_spoof_field = None;
+                                *changed = true;
+                            }
+                            if esc
+                                || icon_square_btn(
+                                    ui,
+                                    Icon::Close,
+                                    p.surface_high,
+                                    p.surface_highest,
+                                    p.on_surface_muted,
+                                    32.0,
+                                    if ru { "Отмена" } else { "Cancel" },
+                                )
+                                .clicked()
+                            {
+                                self.editing_spoof_field = None;
+                            }
+                        });
+                        ui.label(RichText::new(*label).size(11.5).color(p.on_surface_muted));
+                    } else {
+                        let row_resp = ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let text_col = if mode == SpoofMode::Off {
+                                    p.on_surface_muted
+                                } else {
+                                    p.on_surface
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&current_val)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(text_col),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.label(
+                                    RichText::new(*label)
+                                        .size(11.5)
+                                        .color(p.on_surface_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (rect, btn_resp) =
+                                    ui.allocate_exact_size(Vec2::new(38.0, 34.0), Sense::click());
+                                let fill = if btn_resp.hovered() {
+                                    p.selected_row_hover
+                                } else {
+                                    p.selected_row
+                                };
+                                ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
+                                icons::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                                    Icon::Edit,
+                                    p.primary,
+                                );
+                                if btn_resp
+                                    .on_hover_text(if ru { "Изменить" } else { "Edit" })
+                                    .clicked()
+                                {
+                                    self.editing_spoof_field = Some(*field);
+                                    self.spoof_edit_buf = current_val.clone();
+                                    self.spoof_edit_focus_pending = true;
+                                }
+                            });
+                        });
+                        if row_resp.response.interact(Sense::click()).clicked() {
+                            self.editing_spoof_field = Some(*field);
+                            self.spoof_edit_buf = current_val;
+                            self.spoof_edit_focus_pending = true;
+                        }
+                    }
+                });
+            }
+        });
     }
 
     fn render_logs(&mut self, ui: &mut egui::Ui, p: &M3Palette, st: &SharedState) {
@@ -1970,6 +2326,74 @@ fn icon_square_btn(
     }
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(side * 0.50));
     icons::paint(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+fn spoof_happ_btn(ui: &mut egui::Ui, p: &M3Palette, active: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 38.0), Sense::click());
+    let bg = if active {
+        if resp.hovered() { p.primary_hover } else { p.primary }
+    } else if resp.hovered() {
+        p.surface_highest
+    } else {
+        p.surface_high
+    };
+    let fg = if active { p.on_primary } else { p.on_surface };
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    // Bold slanted "H" glyph echoing Happ's mark
+    let c = rect.center();
+    let st = Stroke::new(3.0, fg);
+    ui.painter().line_segment([pos2(c.x - 4.0, c.y - 8.5), pos2(c.x - 7.5, c.y + 8.5)], st);
+    ui.painter().line_segment([pos2(c.x + 7.5, c.y - 8.5), pos2(c.x + 4.0, c.y + 8.5)], st);
+    ui.painter().line_segment([pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)], Stroke::new(2.8, fg));
+    resp.on_hover_text(tooltip)
+}
+
+fn spoof_text_btn(
+    ui: &mut egui::Ui,
+    p: &M3Palette,
+    active: bool,
+    label: &str,
+    width: f32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
+    let bg = if active {
+        if resp.hovered() { p.primary_hover } else { p.primary }
+    } else if resp.hovered() {
+        p.surface_highest
+    } else {
+        p.surface_high
+    };
+    let fg = if active { p.on_primary } else { p.on_surface };
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.5, FontFamily::Proportional),
+        fg,
+    );
+    resp.on_hover_text(tooltip)
+}
+
+fn spoof_ban_btn(ui: &mut egui::Ui, p: &M3Palette, active: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 38.0), Sense::click());
+    let bg = if active {
+        if resp.hovered() { p.primary_hover } else { p.primary }
+    } else if resp.hovered() {
+        p.surface_highest
+    } else {
+        p.surface_high
+    };
+    let fg = if active { p.on_primary } else { p.on_surface_muted };
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        Icon::Ban,
+        fg,
+    );
     resp.on_hover_text(tooltip)
 }
 
