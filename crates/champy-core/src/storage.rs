@@ -1,7 +1,8 @@
 use crate::model::{
-    AppSettings, Profile, ProfileType, RecoveryState, ServersSort, Subscription, WidgetTelemetry,
-    STANDALONE_SUBSCRIPTION_ID,
+    AppSettings, DailyTrafficBucket, Profile, ProfileType, RecoveryState, ServersSort,
+    Subscription, WidgetTelemetry, STANDALONE_SUBSCRIPTION_ID,
 };
+use chrono::Datelike;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ pub struct AppPaths {
     pub settings_path: PathBuf,
     pub telemetry_path: PathBuf,
     pub recovery_path: PathBuf,
+    pub daily_traffic_path: PathBuf,
     pub asset_dir: PathBuf,
 }
 
@@ -51,14 +53,35 @@ impl AppPaths {
         let settings_path = data_dir.join("settings.json");
         let telemetry_path = data_dir.join("telemetry.json");
         let recovery_path = data_dir.join("recovery-state.json");
+        let daily_traffic_path = data_dir.join("daily-traffic.json");
         Self {
             data_dir,
             db_path,
             settings_path,
             telemetry_path,
             recovery_path,
+            daily_traffic_path,
             asset_dir,
         }
+    }
+
+    pub fn load_daily_traffic(&self) -> Vec<DailyTrafficBucket> {
+        let Ok(raw) = fs::read_to_string(&self.daily_traffic_path) else {
+            return Vec::new();
+        };
+        let all: Vec<DailyTrafficBucket> = serde_json::from_str(&raw).unwrap_or_default();
+        let today = chrono::Local::now().date_naive().num_days_from_ce() as i64 - 719_163;
+        let first_day = today - 6;
+        let mut week: Vec<DailyTrafficBucket> = all
+            .into_iter()
+            .filter(|b| b.epoch_day >= first_day && b.epoch_day <= today)
+            .collect();
+        week.sort_by_key(|b| b.epoch_day);
+        week
+    }
+
+    pub fn save_daily_traffic(&self, week: &[DailyTrafficBucket]) -> Result<(), String> {
+        write_atomic_json(&self.daily_traffic_path, &week)
     }
 
     pub fn load_settings(&self) -> AppSettings {

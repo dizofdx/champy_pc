@@ -542,6 +542,55 @@ impl Default for ConnectionSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontChoice {
+    GoogleSans,
+    Inter,
+    System,
+}
+
+impl Default for FontChoice {
+    fn default() -> Self {
+        Self::GoogleSans
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagStyle {
+    Twemoji,
+    Geometric,
+    Text,
+}
+
+impl Default for FlagStyle {
+    fn default() -> Self {
+        Self::Twemoji
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DailyTrafficBucket {
+    pub epoch_day: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficSample {
+    pub ts_ms: i64,
+    pub down_bps: u64,
+    pub up_bps: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossSample {
+    pub ts_ms: i64,
+    pub lost: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
@@ -551,6 +600,10 @@ pub struct UiSettings {
     pub custom_accent_hex: String,
     pub wallpaper_path: Option<String>,
     pub wallpaper_scrim: f32,
+    pub frosted_glass: bool,
+    pub blur_strength: f32,
+    pub font_choice: FontChoice,
+    pub flag_style: FlagStyle,
     pub language: UiLanguage,
     pub compact_server_list: bool,
     pub mask_addresses: bool,
@@ -566,6 +619,10 @@ impl Default for UiSettings {
             custom_accent_hex: "#C8DA9B".to_string(),
             wallpaper_path: None,
             wallpaper_scrim: 0.62,
+            frosted_glass: true,
+            blur_strength: 12.0,
+            font_choice: FontChoice::GoogleSans,
+            flag_style: FlagStyle::Twemoji,
             language: UiLanguage::Ru,
             compact_server_list: false,
             mask_addresses: false,

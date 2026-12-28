@@ -117,19 +117,24 @@ impl SpeedTracker {
     }
 
     pub fn update(&mut self, current: TrafficCounters, now_ms: i64) -> (u64, u64) {
+        let (down_bps, up_bps, _, _) = self.update_with_delta(current, now_ms);
+        (down_bps, up_bps)
+    }
+
+    pub fn update_with_delta(&mut self, current: TrafficCounters, now_ms: i64) -> (u64, u64, u64, u64) {
         let Some((prev, prev_ms)) = self.last else {
             self.last = Some((current, now_ms));
-            return (0, 0);
+            return (0, 0, 0, 0);
         };
         let dt_ms = now_ms.saturating_sub(prev_ms);
         self.last = Some((current, now_ms));
         if dt_ms <= 0 {
-            return (0, 0);
+            return (0, 0, 0, 0);
         }
         let d_down = current.downlink_bytes.saturating_sub(prev.downlink_bytes);
         let d_up = current.uplink_bytes.saturating_sub(prev.uplink_bytes);
         let down_bps = (d_down as u128 * 1000 / dt_ms as u128) as u64;
         let up_bps = (d_up as u128 * 1000 / dt_ms as u128) as u64;
-        (down_bps, up_bps)
+        (down_bps, up_bps, d_down, d_up)
     }
 }

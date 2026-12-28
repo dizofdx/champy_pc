@@ -27,6 +27,7 @@ pub struct M3Palette {
     pub ping_good: Color32,
     pub ping_mid: Color32,
     pub ping_bad: Color32,
+    pub tx_warm: Color32,
 }
 
 impl M3Palette {
@@ -98,6 +99,7 @@ impl M3Palette {
                 ping_good: Color32::from_rgb(0x7B, 0xD8, 0x8F),
                 ping_mid: Color32::from_rgb(0xF2, 0xC1, 0x4E),
                 ping_bad: Color32::from_rgb(0xF2, 0x8B, 0x82),
+                tx_warm: Color32::from_rgb(0xF5, 0xE7, 0xC4),
             }
         } else {
             Self {
@@ -123,6 +125,7 @@ impl M3Palette {
                 ping_good: Color32::from_rgb(0x1E, 0x8E, 0x52),
                 ping_mid: Color32::from_rgb(0xB8, 0x7A, 0x00),
                 ping_bad: Color32::from_rgb(0xC5, 0x39, 0x29),
+                tx_warm: Color32::from_rgb(0xC8, 0x8A, 0x2B),
             }
         }
     }

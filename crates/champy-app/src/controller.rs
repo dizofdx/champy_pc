@@ -4,9 +4,10 @@ use champy_core::auto_switch::{
 use champy_core::ipc::{ServiceRequest, ServiceResponse, DEFAULT_SERVICE_NAME, DEFAULT_SERVICE_PIPE};
 use champy_core::link_utils::{now_millis, redact_config_json, redact_url};
 use champy_core::model::{
-    AppSettings, Profile, RecoveryState, Subscription, TunnelMode, TunnelState, UiLanguage,
-    WidgetTelemetry, BULK_PING_CONCURRENCY, CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING,
-    REGULAR_PING_CONCURRENCY, STANDALONE_SUBSCRIPTION_ID, WIDGET_SPEED_INTERVAL_MS,
+    AppSettings, DailyTrafficBucket, LossSample, Profile, RecoveryState, Subscription,
+    TrafficSample, TunnelMode, TunnelState, UiLanguage, WidgetTelemetry, BULK_PING_CONCURRENCY,
+    CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING, REGULAR_PING_CONCURRENCY,
+    STANDALONE_SUBSCRIPTION_ID, WIDGET_SPEED_INTERVAL_MS,
 };
 use champy_core::parsers::subscription::{
     decode_body, is_nested_subscription_url, parse as parse_subscription_body,
@@ -22,6 +23,7 @@ use champy_core::sub_headers;
 use champy_core::xray_config::{build_full, build_outbound, build_probe_config, DIRECT_TAG, PROXY_TAG};
 use champy_win::accent::{is_windows_dark_mode, read_windows_accent_rgb};
 use champy_win::autostart::set_autostart;
+use champy_win::device_identity::read_device_identity;
 use champy_win::dpapi::{protect_string, unprotect_string};
 use champy_win::elevation::{launch_elevated_hidden, query_service_state, ServiceInstallState};
 use champy_win::hash::verify_runtime_assets;
@@ -30,6 +32,7 @@ use champy_win::pipe::{current_user_sid, send_request};
 use champy_win::process::XrayProcess;
 use champy_win::proxy::{capture_wininet_snapshot, enable_system_proxy, restore_wininet_snapshot};
 use champy_win::recovery::is_ipv6_disabled_in_registry;
+use chrono::Datelike;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,7 @@ pub enum BackendCmd {
     SelectProfile(String),
     SaveSettings(AppSettings),
     RegenerateSpoofIdentity,
+    ResetSpoofToDevice,
     ImportSubscription { name: String, url: String },
     RefreshSubscription(String),
     DeleteSubscription(String),
@@ -86,6 +90,10 @@ pub struct SharedState {
     pub filtered_virtual_count: usize,
     pub pending_auto_switch: Option<EffectiveNetwork>,
     pub assets_dir: PathBuf,
+    pub daily_traffic: Vec<DailyTrafficBucket>,
+    pub traffic_history: Vec<TrafficSample>,
+    pub loss_history: Vec<LossSample>,
+    pub xray_version: String,
     #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
@@ -128,12 +136,23 @@ impl BackendHandle {
                 settings.connection.selected_subscription_id = STANDALONE_SUBSCRIPTION_ID.to_string();
             }
         }
-        let spoof_changed = settings.connection.spoof.ensure_identity(settings.ui.language);
+        let dev = read_device_identity();
+        let spoof_changed = settings.connection.spoof.ensure_identity_from_device(
+            settings.ui.language,
+            &dev.os_name,
+            &dev.os_version,
+            &dev.device_model,
+            &dev.language,
+            &dev.user_id,
+            &dev.hwid,
+        );
         settings.connection.spoof_mode = settings.connection.spoof.mode;
         if spoof_changed {
             let _ = paths.save_settings(&settings);
         }
         let telemetry = paths.load_telemetry();
+        let daily_traffic = paths.load_daily_traffic();
+        let xray_version = read_xray_version(&asset_dir);
         let shared = Arc::new(Mutex::new(SharedState {
             settings,
             tunnel_state: TunnelState::Down,
@@ -159,6 +178,10 @@ impl BackendHandle {
             filtered_virtual_count: 0,
             pending_auto_switch: None,
             assets_dir: asset_dir.clone(),
+            daily_traffic,
+            traffic_history: Vec::new(),
+            loss_history: Vec::new(),
+            xray_version,
             data_dir: data_dir.clone(),
         }));
 
@@ -238,8 +261,14 @@ async fn worker_loop(
 
     let mut debouncer = AutoSwitchDebouncer::default();
     let mut stats_tick = tokio::time::interval(Duration::from_millis(WIDGET_SPEED_INTERVAL_MS));
+    let mut loss_tick = tokio::time::interval(Duration::from_secs(15));
     let mut net_tick = tokio::time::interval(Duration::from_millis(1_000));
     let mut ui_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut hidden_stride: u32 = 0;
+    let mut last_daily_flush_ms: i64 = now_millis();
+    let mut daily_dirty = false;
+    let mut traffic_buf: VecDeque<TrafficSample> = VecDeque::with_capacity(420);
+    let mut loss_buf: VecDeque<LossSample> = VecDeque::with_capacity(90);
 
     loop {
         tokio::select! {
@@ -247,6 +276,11 @@ async fn worker_loop(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     BackendCmd::Shutdown => {
+                        if daily_dirty {
+                            if let Ok(s) = shared.lock() {
+                                let _ = paths.save_daily_traffic(&s.daily_traffic);
+                            }
+                        }
                         stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
                         break;
                     }
@@ -264,7 +298,16 @@ async fn worker_loop(
                                 let _ = set_autostart(new_settings.connection.autostart_windows, &exe);
                             }
                         }
-                        new_settings.connection.spoof.ensure_identity(new_settings.ui.language);
+                        let dev = read_device_identity();
+                        new_settings.connection.spoof.ensure_identity_from_device(
+                            new_settings.ui.language,
+                            &dev.os_name,
+                            &dev.os_version,
+                            &dev.device_model,
+                            &dev.language,
+                            &dev.user_id,
+                            &dev.hwid,
+                        );
                         new_settings.connection.spoof_mode = new_settings.connection.spoof.mode;
                         let _ = paths.save_settings(&new_settings);
                         if let Ok(mut s) = shared.lock() {
@@ -292,6 +335,44 @@ async fn worker_loop(
                         };
                         if !mode_summary.is_empty() {
                             push_log(format!("[sub] Identity regenerated ({mode_summary})"));
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::ResetSpoofToDevice => {
+                        let dev = read_device_identity();
+                        let log_msg = if let Ok(mut s) = shared.lock() {
+                            s.settings.connection.spoof.apply_device_identity(
+                                &dev.os_name,
+                                &dev.os_version,
+                                &dev.device_model,
+                                &dev.language,
+                                &dev.user_id,
+                                &dev.hwid,
+                            );
+                            s.settings.connection.spoof_mode = s.settings.connection.spoof.mode;
+                            let _ = paths.save_settings(&s.settings);
+                            let ru = s.settings.ui.language == UiLanguage::Ru;
+                            s.status_toast = Some(
+                                if ru {
+                                    "Данные маскировки сброшены на параметры этого ПК"
+                                } else {
+                                    "Spoof fingerprint reset to this PC"
+                                }
+                                .to_string(),
+                            );
+                            format!(
+                                "[sub] Spoof reset to PC: os={} ver={} model={} lang={} ({})",
+                                dev.os_name,
+                                dev.os_version,
+                                dev.device_model,
+                                dev.language,
+                                s.settings.connection.spoof.log_summary()
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if !log_msg.is_empty() {
+                            push_log(log_msg);
                         }
                         ctx.request_repaint();
                     }
@@ -340,7 +421,7 @@ async fn worker_loop(
                             .map(|s| s.settings.connection.spoof.clone())
                             .unwrap_or_default();
                         push_log(format!("[sub] Fetching {} ({})", redact_url(&url), spoof.log_summary()));
-                        match fetch_subscription(&url, &spoof, 0).await {
+                        match fetch_subscription(&url, &spoof, 0, &push_log).await {
                             Ok((meta, parsed)) => {
                                 let sub_id = uuid::Uuid::new_v4().to_string();
                                 let sub_name = if !name.trim().is_empty() {
@@ -393,7 +474,7 @@ async fn worker_loop(
                         if let Some(mut sub) = sub_opt {
                             let plain_url = unprotect_string(&sub.url);
                             push_log(format!("[sub] Refreshing {} ({})", redact_url(&plain_url), spoof.log_summary()));
-                            match fetch_subscription(&plain_url, &spoof, 0).await {
+                            match fetch_subscription(&plain_url, &spoof, 0, &push_log).await {
                                 Ok((meta, parsed)) => {
                                     if let Some(t) = meta.title {
                                         if sub.name.is_empty() { sub.name = t; }
@@ -553,20 +634,71 @@ async fn worker_loop(
                 }
             }
             _ = stats_tick.tick() => {
-                // Only poll StatsService when tunnel UP and main window or mini-widget is visible.
-                if let Some(sess) = &active {
-                    if main_visible || widget_visible {
+                // Poll every tick when visible, or slower stride (every 4th tick ~10s) when hidden
+                // so the 15-minute traffic chart and weekly bars stay warm across trips away.
+                let visible = main_visible || widget_visible;
+                let should_poll = if visible {
+                    hidden_stride = 0;
+                    true
+                } else {
+                    hidden_stride = hidden_stride.wrapping_add(1);
+                    hidden_stride % 4 == 0
+                };
+                if should_poll {
+                    if let Some(sess) = &active {
                         if let Some(client) = &stats_client {
                             if let Ok(counters) = client.query_outbound_traffic(sess.api_port, PROXY_TAG).await {
                                 let now = now_millis();
-                                let (down_bps, up_bps) = speed_tracker.update(counters, now);
+                                let (down_bps, up_bps, d_down, d_up) = speed_tracker.update_with_delta(counters, now);
+                                let cutoff = now - 15 * 60_000;
+                                traffic_buf.push_back(TrafficSample { ts_ms: now, down_bps, up_bps });
+                                while traffic_buf.front().is_some_and(|s| s.ts_ms < cutoff) {
+                                    traffic_buf.pop_front();
+                                }
+                                let today = local_epoch_day();
                                 if let Ok(mut s) = shared.lock() {
                                     s.telemetry.patch_speed(down_bps, up_bps, now);
-                                    let _ = paths.save_telemetry(&s.telemetry);
+                                    if visible {
+                                        let _ = paths.save_telemetry(&s.telemetry);
+                                    }
+                                    s.traffic_history = traffic_buf.iter().copied().collect();
+                                    if d_down > 0 || d_up > 0 {
+                                        add_daily_bucket(&mut s.daily_traffic, today, d_down, d_up);
+                                        daily_dirty = true;
+                                    }
+                                    if daily_dirty && now - last_daily_flush_ms >= 30_000 {
+                                        let _ = paths.save_daily_traffic(&s.daily_traffic);
+                                        last_daily_flush_ms = now;
+                                        daily_dirty = false;
+                                    }
                                 }
-                                ctx.request_repaint();
+                                if visible {
+                                    ctx.request_repaint();
+                                }
                             }
                         }
+                    }
+                }
+            }
+            _ = loss_tick.tick() => {
+                if let Some(sess) = &active {
+                    let http_port = sess.http_port;
+                    let test_url = shared.lock().map(|s| s.settings.connection.delay_test_url.clone()).unwrap_or_default();
+                    let ms = measure_delay_via_http_proxy(http_port, &test_url, Duration::from_secs(4)).await;
+                    let now = now_millis();
+                    let cutoff = now - 15 * 60_000;
+                    loss_buf.push_back(LossSample { ts_ms: now, lost: ms.is_none() });
+                    while loss_buf.front().is_some_and(|s| s.ts_ms < cutoff) {
+                        loss_buf.pop_front();
+                    }
+                    if let Ok(mut s) = shared.lock() {
+                        s.loss_history = loss_buf.iter().copied().collect();
+                        if ms.is_some() {
+                            s.telemetry.patch_ping(ms, now);
+                        }
+                    }
+                    if main_visible || widget_visible {
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -875,6 +1007,7 @@ fn stop_active(
 
     speed_tracker.reset();
     if let Ok(mut s) = shared.lock() {
+        let _ = paths.save_daily_traffic(&s.daily_traffic);
         s.tunnel_state = TunnelState::Down;
         s.active_mode = None;
         s.active_profile_id = None;
@@ -882,6 +1015,42 @@ fn stop_active(
         s.telemetry.reset(now_millis());
         let _ = paths.save_telemetry(&s.telemetry);
     }
+}
+
+fn local_epoch_day() -> i64 {
+    chrono::Local::now().date_naive().num_days_from_ce() as i64 - 719_163
+}
+
+fn add_daily_bucket(week: &mut Vec<DailyTrafficBucket>, today: i64, rx: u64, tx: u64) {
+    let first_day = today - 6;
+    week.retain(|b| b.epoch_day >= first_day && b.epoch_day <= today);
+    if let Some(entry) = week.iter_mut().find(|b| b.epoch_day == today) {
+        entry.rx_bytes = entry.rx_bytes.saturating_add(rx);
+        entry.tx_bytes = entry.tx_bytes.saturating_add(tx);
+    } else {
+        week.push(DailyTrafficBucket {
+            epoch_day: today,
+            rx_bytes: rx,
+            tx_bytes: tx,
+        });
+    }
+    week.sort_by_key(|b| b.epoch_day);
+}
+
+fn read_xray_version(asset_dir: &Path) -> String {
+    let p = asset_dir.join("asset-hashes.json");
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for key in ["xray_version", "xrayVersion", "version"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    if !s.trim().is_empty() {
+                        return s.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+    "v26.12.22".to_string()
 }
 
 fn set_down_error(shared: &Arc<Mutex<SharedState>>, msg: String) {
@@ -925,6 +1094,7 @@ async fn fetch_subscription(
     raw_url: &str,
     spoof: &SpoofSettings,
     depth: u8,
+    push_log: &impl Fn(String),
 ) -> Result<(sub_headers::SubscriptionMetadata, Vec<Profile>), String> {
     if depth > 2 {
         return Err("Слишком глубокая вложенность подписок".to_string());
@@ -936,9 +1106,9 @@ async fn fetch_subscription(
         return Err("Подписка должна использовать схему http:// или https://".to_string());
     }
 
-    // Disable automatic redirects so sensitive spoof headers (`x-hwid`, `X-Device-ID`,
-    // and `user_id`-bearing UA) are kept on panel/same-site redirects but stripped on
-    // redirects to unrelated third-party hosts.
+    // Disable auto-redirects and follow 301/302/303/307/308 manually so we keep ALL spoof
+    // headers (`User-Agent`, `x-hwid`, `X-Device-ID`, `x-device-*`) on valid HTTPS redirects
+    // (including mirror/CDN domains used by panels), while blocking https->http downgrade.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
@@ -946,9 +1116,14 @@ async fn fetch_subscription(
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
     let spoof_headers = spoof.build_headers(env!("CARGO_PKG_VERSION"));
+    let diag = SpoofSettings::diagnostic_summary(&spoof_headers, spoof.mode, spoof.send_hwid);
     let mut current_url = origin_url.clone();
     let mut resp = None;
+    let mut hops: usize = 0;
+    let mut last_status: u16 = 0;
+
     for hop in 0..=MAX_SUBSCRIPTION_REDIRECTS {
+        hops = hop;
         let mut req = client.get(current_url.clone());
         let keep_spoof = should_keep_spoof_headers_on_redirect(&origin_url, &current_url);
         if keep_spoof {
@@ -960,16 +1135,19 @@ async fn fetch_subscription(
                 .header("User-Agent", NATIVE_USER_AGENT)
                 .header("Accept", "*/*");
         }
-        let r = req
-            .send()
-            .await
-            .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+        let r = req.send().await.map_err(|e| {
+            push_log(format!("[sub/err] {diag} hops={hops} net_err={e}"));
+            format!("Ошибка загрузки подписки: {e}")
+        })?;
         let status = r.status();
-        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        last_status = status.as_u16();
+        if matches!(last_status, 301 | 302 | 303 | 307 | 308) {
             if hop >= MAX_SUBSCRIPTION_REDIRECTS {
+                push_log(format!("[sub/err] {diag} status={last_status} hops={hops} too_many_redirects"));
                 return Err("Слишком много перенаправлений при загрузке подписки".to_string());
             }
             let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                push_log(format!("[sub/err] {diag} status={last_status} hops={hops} missing_location"));
                 return Err(format!("Сервер вернул HTTP {status} без заголовка Location"));
             };
             let next = current_url
@@ -982,6 +1160,7 @@ async fn fetch_subscription(
             continue;
         }
         if !status.is_success() {
+            push_log(format!("[sub/err] {diag} status={last_status} hops={hops}"));
             return Err(format!("Сервер подписки вернул HTTP {status}"));
         }
         resp = Some(r);
@@ -1012,14 +1191,20 @@ async fn fetch_subscription(
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
     if body.trim().is_empty() {
+        push_log(format!("[sub/err] {diag} status={last_status} hops={hops} servers=0 empty_body"));
         return Err("Пустой ответ от сервера подписки".to_string());
     }
     let decoded = decode_body(&body);
     let meta = sub_headers::parse_response(&header_map, &decoded);
     if let Some(nested) = is_nested_subscription_url(&decoded) {
-        return Box::pin(fetch_subscription(&nested, spoof, depth + 1)).await;
+        push_log(format!("[sub] {diag} status={last_status} hops={hops} nested_redirect"));
+        return Box::pin(fetch_subscription(&nested, spoof, depth + 1, push_log)).await;
     }
     let profiles = parse_subscription_body(&decoded);
+    push_log(format!(
+        "[sub/ok] {diag} status={last_status} hops={hops} servers={}",
+        profiles.len()
+    ));
     if profiles.is_empty() {
         return Err("Подписка не содержит поддерживаемых конфигов".to_string());
     }

@@ -3,6 +3,8 @@ pub mod accent;
 #[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
+pub mod device_identity;
+#[cfg(windows)]
 pub mod dpapi;
 #[cfg(windows)]
 pub mod elevation;
@@ -17,3 +19,5 @@ pub mod process;
 pub mod proxy;
 #[cfg(windows)]
 pub mod recovery;
+#[cfg(windows)]
+pub mod single_instance;

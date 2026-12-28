@@ -6,7 +6,6 @@ pub enum Icon {
     Globe,
     Route,
     Network,
-    Logs,
     Widget,
     Power,
     Plus,
@@ -26,6 +25,20 @@ pub enum Icon {
     Edit,
     Check,
     ChevronDown,
+    Stats,
+    Settings,
+    Info,
+    Copy,
+    EyeOff,
+    Blur,
+    Sun,
+    Moon,
+    Swap,
+    Wifi,
+    Download,
+    Loss,
+    ListCompact,
+    Speed,
 }
 
 /// Paints crisp minimalist rounded vector icons directly via `egui::Painter`
@@ -92,11 +105,6 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 );
                 p.circle_filled(pos2(c.x + kx, c.y + dy), s * 0.25, color);
             }
-        }
-        Icon::Logs => {
-            p.line_segment([pos2(c.x - s * 0.65, c.y - s * 0.42), pos2(c.x + s * 0.65, c.y - s * 0.42)], st);
-            p.line_segment([pos2(c.x - s * 0.65, c.y), pos2(c.x + s * 0.42, c.y)], st);
-            p.line_segment([pos2(c.x - s * 0.65, c.y + s * 0.42), pos2(c.x + s * 0.20, c.y + s * 0.42)], st);
         }
         Icon::Widget => {
             let r1 = Rect::from_min_max(pos2(c.x - s * 0.68, c.y - s * 0.68), pos2(c.x - s * 0.12, c.y + s * 0.04));
@@ -272,6 +280,108 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ],
                 st,
             ));
+        }
+        Icon::Stats => {
+            let bw = s * 0.30;
+            p.rect_filled(Rect::from_min_max(pos2(c.x - s * 0.62, c.y - s * 0.08), pos2(c.x - s * 0.62 + bw, c.y + s * 0.68)), 2.0, color);
+            p.rect_filled(Rect::from_min_max(pos2(c.x - bw * 0.5, c.y - s * 0.68), pos2(c.x + bw * 0.5, c.y + s * 0.68)), 2.0, color);
+            p.rect_filled(Rect::from_min_max(pos2(c.x + s * 0.62 - bw, c.y + s * 0.14), pos2(c.x + s * 0.62, c.y + s * 0.68)), 2.0, color);
+        }
+        Icon::Settings => {
+            let r = s * 0.58;
+            p.circle_stroke(c, r, st);
+            p.circle_stroke(c, r * 0.40, Stroke::new(sw * 0.9, color));
+            for i in 0..6 {
+                let a = i as f32 * std::f32::consts::PI / 3.0;
+                p.line_segment(
+                    [pos2(c.x + r * 0.95 * a.cos(), c.y + r * 0.95 * a.sin()), pos2(c.x + s * 0.80 * a.cos(), c.y + s * 0.80 * a.sin())],
+                    Stroke::new(sw * 1.15, color),
+                );
+            }
+        }
+        Icon::Info => {
+            p.circle_stroke(c, s * 0.72, st);
+            p.circle_filled(pos2(c.x, c.y - s * 0.34), sw * 0.65, color);
+            p.line_segment([pos2(c.x, c.y - s * 0.04), pos2(c.x, c.y + s * 0.44)], st);
+        }
+        Icon::Copy => {
+            let back = Rect::from_min_max(pos2(c.x - s * 0.56, c.y - s * 0.64), pos2(c.x + s * 0.24, c.y + s * 0.24));
+            let front = Rect::from_min_max(pos2(c.x - s * 0.22, c.y - s * 0.24), pos2(c.x + s * 0.58, c.y + s * 0.64));
+            p.rect_stroke(back, 2.0, Stroke::new(sw * 0.85, color), StrokeKind::Middle);
+            p.rect_stroke(front, 2.0, st, StrokeKind::Middle);
+        }
+        Icon::EyeOff => {
+            p.circle_stroke(c, s * 0.30, st);
+            p.line_segment([pos2(c.x - s * 0.64, c.y - s * 0.58), pos2(c.x + s * 0.64, c.y + s * 0.58)], st);
+        }
+        Icon::Blur => {
+            for gx in -1..=1 {
+                for gy in -1..=1 {
+                    let r = if gx == 0 && gy == 0 { s * 0.17 } else { s * 0.11 };
+                    p.circle_filled(pos2(c.x + gx as f32 * s * 0.40, c.y + gy as f32 * s * 0.40), r, color);
+                }
+            }
+        }
+        Icon::Sun => {
+            p.circle_stroke(c, s * 0.34, st);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                p.line_segment(
+                    [pos2(c.x + s * 0.54 * a.cos(), c.y + s * 0.54 * a.sin()), pos2(c.x + s * 0.76 * a.cos(), c.y + s * 0.76 * a.sin())],
+                    Stroke::new(sw * 0.9, color),
+                );
+            }
+        }
+        Icon::Moon => {
+            let mut pts = Vec::with_capacity(20);
+            for i in 0..=16 {
+                let a = (-55.0 + 250.0 * (i as f32 / 16.0)).to_radians();
+                pts.push(pos2(c.x + s * 0.64 * a.cos(), c.y + s * 0.64 * a.sin()));
+            }
+            p.add(Shape::line(pts, st));
+        }
+        Icon::Swap => {
+            p.line_segment([pos2(c.x - s * 0.58, c.y - s * 0.24), pos2(c.x + s * 0.58, c.y - s * 0.24)], st);
+            p.line_segment([pos2(c.x + s * 0.28, c.y - s * 0.50), pos2(c.x + s * 0.58, c.y - s * 0.24)], st);
+            p.line_segment([pos2(c.x - s * 0.58, c.y + s * 0.24), pos2(c.x + s * 0.58, c.y + s * 0.24)], st);
+            p.line_segment([pos2(c.x - s * 0.28, c.y + s * 0.50), pos2(c.x - s * 0.58, c.y + s * 0.24)], st);
+        }
+        Icon::Wifi => {
+            p.circle_filled(pos2(c.x, c.y + s * 0.50), s * 0.14, color);
+            for r in [s * 0.44, s * 0.74] {
+                let mut arc = Vec::with_capacity(14);
+                for i in 0..=12 {
+                    let a = (-135.0 + 90.0 * (i as f32 / 12.0)).to_radians();
+                    arc.push(pos2(c.x + r * a.cos(), c.y + s * 0.48 + r * a.sin()));
+                }
+                p.add(Shape::line(arc, st));
+            }
+        }
+        Icon::Download => {
+            p.line_segment([pos2(c.x, c.y - s * 0.66), pos2(c.x, c.y + s * 0.26)], st);
+            p.add(Shape::line(vec![pos2(c.x - s * 0.36, c.y - s * 0.06), pos2(c.x, c.y + s * 0.30), pos2(c.x + s * 0.36, c.y - s * 0.06)], st));
+            p.line_segment([pos2(c.x - s * 0.58, c.y + s * 0.62), pos2(c.x + s * 0.58, c.y + s * 0.62)], st);
+        }
+        Icon::Loss => {
+            let doc = Rect::from_min_max(pos2(c.x - s * 0.46, c.y - s * 0.66), pos2(c.x + s * 0.46, c.y + s * 0.66));
+            p.rect_stroke(doc, 2.0, st, StrokeKind::Middle);
+            p.line_segment([pos2(c.x - s * 0.22, c.y - s * 0.20), pos2(c.x + s * 0.22, c.y + s * 0.24)], Stroke::new(sw * 0.9, color));
+            p.line_segment([pos2(c.x + s * 0.22, c.y - s * 0.20), pos2(c.x - s * 0.22, c.y + s * 0.24)], Stroke::new(sw * 0.9, color));
+        }
+        Icon::ListCompact => {
+            for dy in [-s * 0.36, s * 0.36] {
+                let r = Rect::from_min_max(pos2(c.x - s * 0.64, c.y + dy - s * 0.18), pos2(c.x + s * 0.64, c.y + dy + s * 0.18));
+                p.rect_stroke(r, 2.0, Stroke::new(sw * 0.85, color), StrokeKind::Middle);
+            }
+        }
+        Icon::Speed => {
+            let mut arc = Vec::with_capacity(16);
+            for i in 0..=14 {
+                let a = (-200.0 + 220.0 * (i as f32 / 14.0)).to_radians();
+                arc.push(pos2(c.x + s * 0.64 * a.cos(), c.y + s * 0.12 + s * 0.64 * a.sin()));
+            }
+            p.add(Shape::line(arc, st));
+            p.line_segment([pos2(c.x, c.y + s * 0.16), pos2(c.x + s * 0.38, c.y - s * 0.30)], st);
         }
     }
 }

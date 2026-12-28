@@ -1,6 +1,5 @@
 use crate::model::{SpoofMode, UiLanguage};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 use url::Url;
 use uuid::Uuid;
 
@@ -64,9 +63,9 @@ impl Default for SpoofSettings {
             happ_app_version: DEFAULT_HAPP_APP_VERSION.to_string(),
             incy_app_version: DEFAULT_INCY_APP_VERSION.to_string(),
             language: String::new(),
-            os_name: DEFAULT_OS.to_string(),
-            os_version: DEFAULT_OS_VERSION.to_string(),
-            device_model: DEFAULT_DEVICE_MODEL.to_string(),
+            os_name: String::new(),
+            os_version: String::new(),
+            device_model: String::new(),
             user_id: String::new(),
             hwid: String::new(),
         }
@@ -247,6 +246,87 @@ impl SpoofSettings {
         self.device_model = WINDOWS_DEFAULT_DEVICE_MODEL.to_string();
     }
 
+    pub fn apply_device_identity(
+        &mut self,
+        os_name: &str,
+        os_version: &str,
+        device_model: &str,
+        language: &str,
+        user_id: &str,
+        hwid: &str,
+    ) {
+        self.os_name = os_name.to_string();
+        self.os_version = os_version.to_string();
+        self.device_model = device_model.to_string();
+        self.language = language.to_string();
+        self.user_id = user_id.to_string();
+        self.hwid = hwid.to_string();
+    }
+
+    /// Fills any blank identity fields from the real PC identity (and migrates legacy versions).
+    /// Returns `true` if settings changed and should be saved.
+    pub fn ensure_identity_from_device(
+        &mut self,
+        ui_lang: UiLanguage,
+        os_name: &str,
+        os_version: &str,
+        device_model: &str,
+        language: &str,
+        user_id: &str,
+        hwid: &str,
+    ) -> bool {
+        let mut changed = false;
+        if self.happ_app_version.trim().is_empty() || self.happ_app_version.trim() == LEGACY_HAPP_APP_VERSION {
+            self.happ_app_version = DEFAULT_HAPP_APP_VERSION.to_string();
+            changed = true;
+        }
+        if self.incy_app_version.trim().is_empty() || self.incy_app_version.trim() == LEGACY_INCY_APP_VERSION {
+            self.incy_app_version = DEFAULT_INCY_APP_VERSION.to_string();
+            changed = true;
+        }
+        if self.language.trim().is_empty() {
+            self.language = if !language.trim().is_empty() {
+                language.trim().to_string()
+            } else {
+                match ui_lang {
+                    UiLanguage::Ru => "ru",
+                    UiLanguage::En => DEFAULT_LOCALE,
+                }
+                .to_string()
+            };
+            changed = true;
+        }
+        if self.os_name.trim().is_empty() {
+            self.os_name = non_empty_or(os_name, DEFAULT_OS).to_string();
+            changed = true;
+        }
+        if self.os_version.trim().is_empty() {
+            self.os_version = non_empty_or(os_version, DEFAULT_OS_VERSION).to_string();
+            changed = true;
+        }
+        if self.device_model.trim().is_empty() {
+            self.device_model = non_empty_or(device_model, DEFAULT_DEVICE_MODEL).to_string();
+            changed = true;
+        }
+        if self.user_id.trim().is_empty() {
+            self.user_id = if !user_id.trim().is_empty() {
+                user_id.trim().to_string()
+            } else {
+                Self::random_user_id()
+            };
+            changed = true;
+        }
+        if self.hwid.trim().is_empty() {
+            self.hwid = if !hwid.trim().is_empty() {
+                hwid.trim().to_string()
+            } else {
+                Self::random_hwid()
+            };
+            changed = true;
+        }
+        changed
+    }
+
     /// Safe summary for logs — NEVER contains `user_id`, `hwid`, or subscription URL.
     pub fn log_summary(&self) -> String {
         match self.mode {
@@ -254,6 +334,25 @@ impl SpoofSettings {
             SpoofMode::Incy => format!("Spoofer: INCY, send_hwid={}", self.send_hwid),
             SpoofMode::Off => "Spoofer: Off".to_string(),
         }
+    }
+
+    /// Diagnostic summary of the exact outgoing spoof request headers for Core/App logs:
+    /// includes active mode, exact `User-Agent`, and header **names** (never `x-hwid`/`X-Device-ID` values).
+    pub fn diagnostic_summary(headers: &[(String, String)], mode: SpoofMode, send_hwid: bool) -> String {
+        let ua = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("<none>");
+        let x_names: Vec<&str> = headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| k.len() >= 2 && k[..2].eq_ignore_ascii_case("x-"))
+            .collect();
+        format!(
+            "mode={mode:?} send_hwid={send_hwid} UA=\"{ua}\" x-headers=[{}]",
+            x_names.join(", ")
+        )
     }
 
     /// Builds exact HTTP request headers matching `HappSpoof.headers()` and `SubscriptionFetcher.kt`.
@@ -320,40 +419,16 @@ pub fn normalize_subscription_url(raw_url: &str) -> String {
     }
 }
 
-/// Decides whether spoof identity headers (`x-hwid`, `X-Device-ID`, `user_id`-bearing UA)
-/// may follow a redirect hop. Keeps them on same host or same site domain (panel -> cdn subdomain),
-/// strips them on redirects to unrelated third-party hosts.
+/// Decides whether spoof headers (`User-Agent`, `x-hwid`, `X-Device-ID`, `x-device-*`)
+/// should follow a redirect hop. Matches `d:\Antigravity\champy`'s OkHttp behavior:
+/// preserves spoof headers across panel `301`/`302`/`303`/`307`/`308` redirects (even to
+/// mirror/CDN domains) as long as the redirect does NOT downgrade `https://` to `http://`
+/// and stays within `http`/`https`.
 pub fn should_keep_spoof_headers_on_redirect(origin: &Url, target: &Url) -> bool {
-    let (Some(oh), Some(th)) = (origin.host_str(), target.host_str()) else {
-        return false;
-    };
-    let oh = oh.to_ascii_lowercase();
-    let th = th.to_ascii_lowercase();
-    if oh == th {
-        return true;
-    }
-    // IP addresses must match exactly.
-    if oh.parse::<IpAddr>().is_ok() || th.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    let o_parts: Vec<&str> = oh.split('.').filter(|s| !s.is_empty()).collect();
-    let t_parts: Vec<&str> = th.split('.').filter(|s| !s.is_empty()).collect();
-    if o_parts.len() < 2 || t_parts.len() < 2 {
-        return false;
-    }
-    let last2_match = o_parts[o_parts.len() - 1] == t_parts[t_parts.len() - 1]
-        && o_parts[o_parts.len() - 2] == t_parts[t_parts.len() - 2];
-    if !last2_match {
-        return false;
-    }
-    let sld = o_parts[o_parts.len() - 2];
-    let common_multi_label = matches!(sld, "co" | "com" | "net" | "org" | "gov" | "edu" | "ac");
-    if common_multi_label && o_parts[o_parts.len() - 1].len() == 2 {
-        o_parts.len() >= 3
-            && t_parts.len() >= 3
-            && o_parts[o_parts.len() - 3] == t_parts[t_parts.len() - 3]
-    } else {
-        true
+    match (origin.scheme(), target.scheme()) {
+        ("https", "https") => true,
+        ("http", "http" | "https") => true,
+        _ => false,
     }
 }
 
@@ -521,14 +596,30 @@ mod tests {
     }
 
     #[test]
-    fn redirect_header_policy_protects_unrelated_hosts() {
-        let a = Url::parse("https://sub.example.com/path").unwrap();
-        let b = Url::parse("https://cdn.example.com/other").unwrap();
-        let c = Url::parse("https://tracker.unrelated.org/x").unwrap();
-        let uk1 = Url::parse("https://panel.site1.co.uk/a").unwrap();
-        let uk2 = Url::parse("https://panel.site2.co.uk/b").unwrap();
-        assert!(should_keep_spoof_headers_on_redirect(&a, &b));
-        assert!(!should_keep_spoof_headers_on_redirect(&a, &c));
-        assert!(!should_keep_spoof_headers_on_redirect(&uk1, &uk2));
+    fn redirect_header_policy_preserves_https_and_blocks_downgrade() {
+        let https_a = Url::parse("https://sub.example.com/path").unwrap();
+        let https_b = Url::parse("https://mirror.panel-cdn.org/sub").unwrap();
+        let http_downgrade = Url::parse("http://insecure.example.com/sub").unwrap();
+        let http_a = Url::parse("http://local.panel/sub").unwrap();
+        assert!(should_keep_spoof_headers_on_redirect(&https_a, &https_b));
+        assert!(!should_keep_spoof_headers_on_redirect(&https_a, &http_downgrade));
+        assert!(should_keep_spoof_headers_on_redirect(&http_a, &https_b));
+    }
+
+    #[test]
+    fn diagnostic_summary_omits_hwid_value() {
+        let s = SpoofSettings {
+            mode: SpoofMode::Incy,
+            send_hwid: true,
+            user_id: "50000000000000000005".into(),
+            hwid: "a1b2c3d4e5f60718".into(),
+            ..SpoofSettings::default()
+        };
+        let headers = s.build_headers("0.1.0");
+        let diag = SpoofSettings::diagnostic_summary(&headers, s.mode, s.send_hwid);
+        assert!(diag.contains("INCY/4.0.1/Android/Chumpy/0.1.0/50000000000000000005"));
+        assert!(diag.contains("x-hwid"));
+        assert!(diag.contains("X-Device-ID"));
+        assert!(!diag.contains(&s.hwid));
     }
 }

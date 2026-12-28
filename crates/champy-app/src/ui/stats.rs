@@ -1,0 +1,452 @@
+use crate::controller::SharedState;
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme::M3Palette;
+use crate::ui::{draw_frosted_panel, icon_square_btn, FrostedBg};
+use champy_core::link_utils::now_millis;
+use champy_core::model::{format_bytes_binary, format_rate_bps, TunnelState, UiLanguage};
+use chrono::{Datelike, Local, NaiveDate, Weekday};
+use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Shape, Stroke, Vec2};
+
+const WINDOW_MS: i64 = 15 * 60_000;
+
+pub fn render_stats_tab(
+    ui: &mut egui::Ui,
+    p: &M3Palette,
+    st: &SharedState,
+    frosted: Option<&FrostedBg>,
+    logs_expanded: &mut bool,
+    show_config_json: &mut bool,
+) {
+    let ru = st.settings.ui.language == UiLanguage::Ru;
+    let card_fill = if frosted.is_some() { p.card_glass } else { p.surface };
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 14.0;
+
+        // 1. "Эта неделя" — 7-day rolling stacked bar chart
+        draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+            ui.set_width(ui.available_width());
+            let today_days = Local::now().date_naive().num_days_from_ce() as i64 - 719_163;
+            let mut total_bytes: u64 = 0;
+            let mut bars: Vec<(String, u64, u64)> = Vec::with_capacity(7);
+            for offset in (0..7).rev() {
+                let d = today_days - offset;
+                let (rx, tx) = st
+                    .daily_traffic
+                    .iter()
+                    .find(|b| b.epoch_day == d)
+                    .map(|b| (b.rx_bytes, b.tx_bytes))
+                    .unwrap_or((0, 0));
+                total_bytes = total_bytes.saturating_add(rx).saturating_add(tx);
+                let label = weekday_letter(d, ru).to_string();
+                bars.push((label, rx, tx));
+            }
+            let max_total = bars
+                .iter()
+                .map(|(_, rx, tx)| rx.saturating_add(*tx))
+                .max()
+                .unwrap_or(0)
+                .max(1);
+
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), ir, Icon::Stats, p.on_surface_muted);
+                ui.label(
+                    RichText::new(if ru { "Эта неделя" } else { "This week" })
+                        .size(15.0)
+                        .strong()
+                        .color(p.on_surface),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tot_str = format_bytes_binary(total_bytes.min(i64::MAX as u64) as i64);
+                    ui.label(
+                        RichText::new(format!("{} {tot_str}", if ru { "Всего" } else { "Total" }))
+                            .size(13.0)
+                            .color(p.on_surface_muted),
+                    );
+                });
+            });
+
+            ui.add_space(12.0);
+            let chart_h = 152.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), chart_h), Sense::hover());
+            let painter = ui.painter();
+            let col_w = rect.width() / 7.0;
+            let bar_w = (col_w * 0.44).clamp(16.0, 36.0);
+            let bar_area_h = chart_h - 26.0;
+            let base_y = rect.top() + bar_area_h;
+
+            for (idx, (lbl, rx, tx)) in bars.iter().enumerate() {
+                let cx = rect.left() + col_w * (idx as f32 + 0.5);
+                let tot = rx.saturating_add(*tx);
+                if tot > 0 {
+                    let tot_h = ((tot as f32 / max_total as f32) * (bar_area_h - 8.0)).max(10.0);
+                    let rx_frac = *rx as f32 / tot as f32;
+                    let rx_h = (tot_h * rx_frac).clamp(if *rx > 0 { 4.0 } else { 0.0 }, tot_h);
+                    let tx_h = (tot_h - rx_h).max(0.0);
+
+                    if rx_h > 0.5 {
+                        let rx_rect = Rect::from_min_max(
+                            pos2(cx - bar_w * 0.5, base_y - rx_h),
+                            pos2(cx + bar_w * 0.5, base_y),
+                        );
+                        painter.rect_filled(
+                            rx_rect,
+                            CornerRadius {
+                                nw: if tx_h > 1.0 { 2 } else { 6 },
+                                ne: if tx_h > 1.0 { 2 } else { 6 },
+                                sw: 6,
+                                se: 6,
+                            },
+                            p.primary,
+                        );
+                    }
+                    if tx_h > 0.5 {
+                        let tx_rect = Rect::from_min_max(
+                            pos2(cx - bar_w * 0.5, base_y - rx_h - tx_h - if rx_h > 0.5 { 1.5 } else { 0.0 }),
+                            pos2(cx + bar_w * 0.5, base_y - rx_h - if rx_h > 0.5 { 1.5 } else { 0.0 }),
+                        );
+                        painter.rect_filled(
+                            tx_rect,
+                            CornerRadius {
+                                nw: 6,
+                                ne: 6,
+                                sw: if rx_h > 1.0 { 2 } else { 6 },
+                                se: if rx_h > 1.0 { 2 } else { 6 },
+                            },
+                            p.tx_warm,
+                        );
+                    }
+                }
+                painter.text(
+                    pos2(cx, rect.bottom() - 8.0),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    FontId::proportional(12.5),
+                    p.on_surface_muted,
+                );
+            }
+        });
+
+        // 2. "Трафик" — live 15-minute chart (In / Out + Peak)
+        draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+            ui.set_width(ui.available_width());
+            let up = st.tunnel_state == TunnelState::Up;
+            let down_now = if up { st.telemetry.down_bps } else { 0 };
+            let up_now = if up { st.telemetry.up_bps } else { 0 };
+            let peak = st
+                .traffic_history
+                .iter()
+                .map(|s| s.down_bps.max(s.up_bps))
+                .max()
+                .unwrap_or(0);
+
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), ir, Icon::Download, p.on_surface_muted);
+                ui.label(
+                    RichText::new(if ru { "Трафик" } else { "Traffic" })
+                        .size(15.0)
+                        .strong()
+                        .color(p.on_surface),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                draw_legend_pill(ui, p.primary, if ru { "Входящий" } else { "Download" }, &format_rate_bps(down_now), p);
+                draw_legend_pill(ui, p.tx_warm, if ru { "Исходящий" } else { "Upload" }, &format_rate_bps(up_now), p);
+            });
+
+            ui.add_space(8.0);
+            let chart_h = 152.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), chart_h), Sense::hover());
+            let painter = ui.painter();
+            let grid_col = p.on_surface.linear_multiply(0.06);
+            for i in 0..=4 {
+                let x = rect.left() + rect.width() * (i as f32 / 4.0);
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, grid_col));
+            }
+            for j in 0..=2 {
+                let y = rect.top() + rect.height() * (j as f32 / 2.0);
+                painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, grid_col));
+            }
+
+            let now = now_millis();
+            let start = now - WINDOW_MS;
+            let y_max = (peak.max(1024) as f32) * 1.12;
+            if st.traffic_history.len() >= 2 {
+                let mut down_pts = Vec::with_capacity(st.traffic_history.len());
+                let mut up_pts = Vec::with_capacity(st.traffic_history.len());
+                for s in &st.traffic_history {
+                    let tx = ((s.ts_ms - start) as f32 / WINDOW_MS as f32).clamp(0.0, 1.0);
+                    let x = rect.left() + tx * rect.width();
+                    let yd = rect.bottom() - (s.down_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 6.0) - 2.0;
+                    let yu = rect.bottom() - (s.up_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 6.0) - 2.0;
+                    down_pts.push(pos2(x, yd));
+                    up_pts.push(pos2(x, yu));
+                }
+                painter.add(Shape::line(down_pts, Stroke::new(2.2, p.primary)));
+                painter.add(Shape::line(up_pts, Stroke::new(2.0, p.tx_warm)));
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if ru { "Последние 15 минут" } else { "Last 15 minutes" })
+                        .size(11.5)
+                        .color(p.on_surface_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            if ru { "Пик" } else { "Peak" },
+                            format_rate_bps(peak)
+                        ))
+                        .size(11.5)
+                        .color(p.on_surface_muted),
+                    );
+                });
+            });
+        });
+
+        // 3. "Потери пакетов" — probe every 15s
+        draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+            ui.set_width(ui.available_width());
+            let total_probes = st.loss_history.len();
+            let lost_count = st.loss_history.iter().filter(|s| s.lost).count();
+            let loss_pct = if total_probes == 0 {
+                0
+            } else {
+                ((lost_count as f32 / total_probes as f32) * 100.0).round() as u32
+            };
+
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), ir, Icon::Loss, p.on_surface_muted);
+                ui.label(
+                    RichText::new(if ru { "Потери пакетов" } else { "Packet loss" })
+                        .size(15.0)
+                        .strong()
+                        .color(p.on_surface),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let col = if loss_pct >= 10 {
+                        p.ping_bad
+                    } else if loss_pct > 0 {
+                        p.ping_mid
+                    } else {
+                        p.on_surface_muted
+                    };
+                    ui.label(RichText::new(format!("{loss_pct}%")).size(13.5).strong().color(col));
+                });
+            });
+
+            ui.add_space(10.0);
+            let h = 68.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+            let painter = ui.painter();
+            let base_y = rect.bottom() - 10.0;
+            painter.line_segment(
+                [pos2(rect.left(), base_y), pos2(rect.right(), base_y)],
+                Stroke::new(1.0, p.on_surface.linear_multiply(0.10)),
+            );
+            let now = now_millis();
+            let start = now - WINDOW_MS;
+            for s in &st.loss_history {
+                let tx = ((s.ts_ms - start) as f32 / WINDOW_MS as f32).clamp(0.0, 1.0);
+                let x = rect.left() + tx * rect.width();
+                if s.lost {
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(x - 2.5, rect.top() + 8.0), pos2(x + 2.5, base_y)),
+                        2.0,
+                        p.ping_bad,
+                    );
+                } else {
+                    painter.circle_filled(pos2(x, base_y - 3.0), 2.8, p.on_surface_subtle);
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(if ru { "Замер каждые 15 с" } else { "Sampled every 15s" })
+                    .size(11.5)
+                    .color(p.on_surface_muted),
+            );
+        });
+
+        // 4. Collapsible "Логи ядра"
+        draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+            ui.set_width(ui.available_width());
+            let toggle_resp = ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if ru { "Логи ядра" } else { "Core logs" })
+                            .size(15.0)
+                            .strong()
+                            .color(p.on_surface),
+                    );
+                    if !*logs_expanded {
+                        let preview = st
+                            .logs
+                            .last()
+                            .map(|l| l.as_str())
+                            .unwrap_or(if ru {
+                                "Пока ничего — подключи VPN или обнови подписку"
+                            } else {
+                                "Nothing yet — connect VPN or refresh a subscription"
+                            });
+                        ui.label(
+                            RichText::new(preview)
+                                .size(11.5)
+                                .color(p.on_surface_muted),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let icon = if *logs_expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    if icon_square_btn(
+                        ui,
+                        icon,
+                        p.surface_high,
+                        p.surface_highest,
+                        p.on_surface_muted,
+                        34.0,
+                        if ru { "Свернуть / развернуть" } else { "Toggle logs" },
+                    )
+                    .clicked()
+                    {
+                        *logs_expanded = !*logs_expanded;
+                    }
+                    if icon_square_btn(
+                        ui,
+                        Icon::Copy,
+                        p.surface_high,
+                        p.surface_highest,
+                        p.on_surface,
+                        34.0,
+                        if ru { "Копировать логи" } else { "Copy logs" },
+                    )
+                    .clicked()
+                    {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(st.logs.join("\n"));
+                        }
+                    }
+                });
+            });
+            if toggle_resp.response.interact(Sense::click()).clicked() {
+                *logs_expanded = !*logs_expanded;
+            }
+
+            if *logs_expanded {
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("core_logs_scroll")
+                    .max_height(260.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if st.logs.is_empty() {
+                            ui.label(
+                                RichText::new(if ru { "Записей пока нет" } else { "No log entries yet" })
+                                    .size(11.5)
+                                    .color(p.on_surface_subtle),
+                            );
+                        }
+                        for line in &st.logs {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.on_surface_muted),
+                            );
+                        }
+                    });
+                if !st.last_config_redacted.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(if *show_config_json {
+                                if ru { "Скрыть Xray JSON" } else { "Hide Xray JSON" }
+                            } else if ru {
+                                "Показать Xray JSON (redacted)"
+                            } else {
+                                "Show Xray JSON (redacted)"
+                            })
+                            .clicked()
+                        {
+                            *show_config_json = !*show_config_json;
+                        }
+                        if ui
+                            .button(if ru { "Копировать конфиг" } else { "Copy config" })
+                            .clicked()
+                        {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(st.last_config_redacted.clone());
+                            }
+                        }
+                    });
+                    if *show_config_json {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("cfg_json_inner")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&st.last_config_redacted)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.on_surface_muted),
+                                );
+                            });
+                    }
+                }
+            }
+        });
+
+        ui.add_space(28.0);
+    });
+}
+
+fn draw_legend_pill(ui: &mut egui::Ui, color: Color32, name: &str, value: &str, p: &M3Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (r, _) = ui.allocate_exact_size(vec2(12.0, 4.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::same(2), color);
+        ui.label(RichText::new(name).size(12.0).color(p.on_surface_muted));
+        ui.label(RichText::new(value).size(12.0).strong().color(p.on_surface));
+    });
+}
+
+fn weekday_letter(epoch_day: i64, ru: bool) -> &'static str {
+    let ce = (epoch_day + 719_163) as i32;
+    let wd = NaiveDate::from_num_days_from_ce_opt(ce)
+        .map(|d| d.weekday())
+        .unwrap_or(Weekday::Mon);
+    if ru {
+        match wd {
+            Weekday::Mon => "П",
+            Weekday::Tue => "В",
+            Weekday::Wed => "С",
+            Weekday::Thu => "Ч",
+            Weekday::Fri => "П",
+            Weekday::Sat => "С",
+            Weekday::Sun => "В",
+        }
+    } else {
+        match wd {
+            Weekday::Mon => "M",
+            Weekday::Tue => "T",
+            Weekday::Wed => "W",
+            Weekday::Thu => "T",
+            Weekday::Fri => "F",
+            Weekday::Sat => "S",
+            Weekday::Sun => "S",
+        }
+    }
+}
