@@ -47,6 +47,10 @@ pub struct WallpaperEngine {
     pub version_tick: u64,
     paused: bool,
     kind: WallpaperKind,
+    slideshow_dir: Option<String>,
+    slideshow_files: Vec<String>,
+    slideshow_idx: usize,
+    slideshow_next_at: Option<Instant>,
 }
 
 impl Default for WallpaperEngine {
@@ -63,11 +67,58 @@ impl Default for WallpaperEngine {
             version_tick: 0,
             paused: false,
             kind: WallpaperKind::None,
+            slideshow_dir: None,
+            slideshow_files: Vec::new(),
+            slideshow_idx: 0,
+            slideshow_next_at: None,
         }
     }
 }
 
 impl WallpaperEngine {
+    /// Updates folder slideshow state and returns a path to display when a slideshow folder is active.
+    /// Strict autopause: never advances while `self.paused == true`.
+    pub fn resolve_slideshow_path(&mut self, dir: Option<&str>, interval_minutes: u32) -> Option<String> {
+        let Some(d) = dir.filter(|s| !s.trim().is_empty()) else {
+            self.slideshow_dir = None;
+            self.slideshow_files.clear();
+            self.slideshow_next_at = None;
+            return None;
+        };
+        if self.slideshow_dir.as_deref() != Some(d) {
+            self.slideshow_dir = Some(d.to_string());
+            let mut files = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        if let Some(ext) = p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()) {
+                            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4") {
+                                files.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            files.sort();
+            self.slideshow_files = files;
+            self.slideshow_idx = 0;
+            self.slideshow_next_at = Some(Instant::now() + Duration::from_secs(interval_minutes.clamp(1, 60) as u64 * 60));
+        }
+        if self.slideshow_files.is_empty() {
+            return None;
+        }
+        if !self.paused && self.slideshow_files.len() > 1 {
+            if let Some(next_at) = self.slideshow_next_at {
+                if Instant::now() >= next_at {
+                    self.slideshow_idx = (self.slideshow_idx + 1) % self.slideshow_files.len();
+                    self.slideshow_next_at = Some(Instant::now() + Duration::from_secs(interval_minutes.clamp(1, 60) as u64 * 60));
+                }
+            }
+        }
+        self.slideshow_files.get(self.slideshow_idx).cloned()
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if let WallpaperKind::Mp4 { decoder, .. } = &self.kind {

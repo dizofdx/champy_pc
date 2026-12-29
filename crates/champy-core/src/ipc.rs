@@ -16,6 +16,18 @@ pub enum ServiceRequest {
     StartTun {
         config_json: String,
         api_port: u16,
+        #[serde(default)]
+        kill_switch_enabled: bool,
+        #[serde(default)]
+        bypass_lan: bool,
+        #[serde(default)]
+        server_endpoints: Vec<String>,
+    },
+    SetKillSwitch {
+        enabled: bool,
+        bypass_lan: bool,
+        #[serde(default)]
+        server_endpoints: Vec<String>,
     },
     StopTun,
     GetLogs,
@@ -43,6 +55,8 @@ pub enum ServiceResponse {
         pid: Option<u32>,
         api_port: Option<u16>,
         uptime_secs: u64,
+        #[serde(default)]
+        kill_switch_active: bool,
     },
     Logs {
         lines: Vec<String>,

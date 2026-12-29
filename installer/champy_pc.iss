@@ -2,7 +2,7 @@
 ; Build via: iscc /DAppVersion=0.1.0 /DStageDir=..\dist\setup-stage installer\champy_pc.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef StageDir
@@ -59,6 +59,8 @@ russian.TaskAutostart=Запускать вместе с Windows (свёрнут
 english.TaskAutostart=Start automatically with Windows (minimized to tray)
 russian.TaskService=Установить службу ChampyVpnService (Native TUN без запросов UAC)
 english.TaskService=Install ChampyVpnService (Native TUN without repeated UAC prompts)
+russian.TaskUriSchemes=Ассоциировать ссылки vless://, vmess://, trojan://, hy2:// с champy_pc
+english.TaskUriSchemes=Associate vless://, vmess://, trojan://, hy2:// links with champy_pc
 russian.RemoveUserData=Удалить локальные настройки, базы подписок и кэш в %LOCALAPPDATA%\dizofdx\champy_pc?
 english.RemoveUserData=Delete local settings, subscription databases, and cache in %LOCALAPPDATA%\dizofdx\champy_pc?
 
@@ -66,6 +68,7 @@ english.RemoveUserData=Delete local settings, subscription databases, and cache 
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "installservice"; Description: "{cm:TaskService}"; GroupDescription: "Native TUN:"
+Name: "urischemes"; Description: "{cm:TaskUriSchemes}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -85,6 +88,23 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+; Unconditional champy:// URL scheme registration
+Root: HKCU; Subkey: "Software\Classes\champy"; ValueType: string; ValueName: ""; ValueData: "URL:champy_pc Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\champy"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\champy\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
+; Optional proxy URI schemes
+Root: HKCU; Subkey: "Software\Classes\vless"; ValueType: string; ValueName: ""; ValueData: "URL:VLESS Protocol"; Flags: uninsdeletekey; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\vless"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\vless\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\vmess"; ValueType: string; ValueName: ""; ValueData: "URL:VMess Protocol"; Flags: uninsdeletekey; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\vmess"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\vmess\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\trojan"; ValueType: string; ValueName: ""; ValueData: "URL:Trojan Protocol"; Flags: uninsdeletekey; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\trojan"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\trojan\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\hy2"; ValueType: string; ValueName: ""; ValueData: "URL:Hysteria2 Protocol"; Flags: uninsdeletekey; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\hy2"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: urischemes
+Root: HKCU; Subkey: "Software\Classes\hy2\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: urischemes
 
 [Run]
 Filename: "{app}\{#ServiceExeName}"; Parameters: "--install"; Flags: runhidden waituntilterminated; Tasks: installservice

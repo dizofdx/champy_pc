@@ -20,6 +20,7 @@ use champy_win::{
     pipe::{create_secure_pipe, current_user_sid, read_line_from_pipe, write_line_to_pipe},
     process::XrayProcess,
     recovery::{restore_weak_host_send, snapshot_weak_host_send},
+    wfp_killswitch::KillSwitchGuard,
 };
 
 #[cfg(windows)]
@@ -241,6 +242,7 @@ fn service_main(_arguments: Vec<OsString>) {
 #[cfg(windows)]
 struct TunState {
     xray: Option<XrayProcess>,
+    kill_switch: Option<KillSwitchGuard>,
     logs: Arc<Mutex<VecDeque<String>>>,
     recovery_path: PathBuf,
     runtime_config_path: PathBuf,
@@ -257,6 +259,7 @@ impl TunState {
         let runtime_config_path = data_dir.join("service-xray.json");
         let state = Self {
             xray: None,
+            kill_switch: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             recovery_path,
             runtime_config_path,
@@ -287,7 +290,14 @@ impl TunState {
         }
     }
 
-    fn start_tun(&mut self, config_json: &str, api_port: u16) -> ServiceResponse {
+    fn start_tun(
+        &mut self,
+        config_json: &str,
+        api_port: u16,
+        kill_switch_enabled: bool,
+        bypass_lan: bool,
+        server_endpoints: &[String],
+    ) -> ServiceResponse {
         // Strict privilege boundary validation before spawning xray.exe
         if let Err(e) = validate_tun_config_json(config_json, api_port, &self.asset_dir) {
             helper_log(&format!("start_tun rejected config: {e}"));
@@ -355,26 +365,52 @@ impl TunState {
                 rec2.active_pid = Some(pid);
                 let _ = write_atomic_json(&self.recovery_path, &rec2);
                 self.xray = Some(proc);
-                helper_log(&format!("start_tun ok (xray pid={pid}, api_port={api_port})"));
+                if kill_switch_enabled {
+                    match KillSwitchGuard::enable(&xray_exe, bypass_lan, server_endpoints) {
+                        Ok(guard) => {
+                            self.kill_switch = Some(guard);
+                            helper_log("WFP Kill Switch enabled");
+                        }
+                        Err(e) => {
+                            helper_log(&format!("WFP Kill Switch error: {e}"));
+                        }
+                    }
+                } else {
+                    self.disable_kill_switch();
+                }
+                helper_log(&format!("start_tun ok (xray pid={pid}, api_port={api_port}, ks={})", self.kill_switch.is_some()));
                 ServiceResponse::Ok {
                     message: format!("TUN started (pid={pid})"),
                 }
             }
             Err(e) => {
                 helper_log(&format!("start_tun xray spawn error: {e}"));
+                self.disable_kill_switch();
                 self.recover_if_dirty();
                 ServiceResponse::Error { message: e }
             }
         }
     }
 
-    fn stop_tun(&mut self) {
+    fn disable_kill_switch(&mut self) {
+        if let Some(mut ks) = self.kill_switch.take() {
+            ks.disable();
+            helper_log("WFP Kill Switch disabled");
+        }
+    }
+
+    fn stop_xray_only(&mut self) {
         if let Some(mut proc) = self.xray.take() {
-            helper_log(&format!("stop_tun graceful (xray pid={})", proc.pid()));
+            helper_log(&format!("stop_xray_only (xray pid={})", proc.pid()));
             proc.stop_graceful(Duration::from_millis(3_000));
         }
         let _ = std::fs::remove_file(&self.runtime_config_path);
         self.recover_if_dirty();
+    }
+
+    fn stop_tun(&mut self) {
+        self.stop_xray_only();
+        self.disable_kill_switch();
     }
 
     fn handle_xray_api(&self, args: &[String]) -> ServiceResponse {
@@ -420,7 +456,8 @@ impl TunState {
                         if p.is_running() {
                             (true, Some(p.pid()), Some(p.api_port), p.uptime_secs())
                         } else {
-                            self.stop_tun();
+                            // Keep Kill Switch armed if xray crashed unexpectedly!
+                            self.stop_xray_only();
                             (false, None, None, 0)
                         }
                     }
@@ -432,6 +469,7 @@ impl TunState {
                         pid,
                         api_port,
                         uptime_secs,
+                        kill_switch_active: self.kill_switch.as_ref().is_some_and(|k| k.is_active()),
                     },
                     false,
                 )
@@ -439,7 +477,43 @@ impl TunState {
             ServiceRequest::StartTun {
                 config_json,
                 api_port,
-            } => (self.start_tun(&config_json, api_port), false),
+                kill_switch_enabled,
+                bypass_lan,
+                server_endpoints,
+            } => (
+                self.start_tun(
+                    &config_json,
+                    api_port,
+                    kill_switch_enabled,
+                    bypass_lan,
+                    &server_endpoints,
+                ),
+                false,
+            ),
+            ServiceRequest::SetKillSwitch {
+                enabled,
+                bypass_lan,
+                server_endpoints,
+            } => {
+                if enabled {
+                    let xray_exe = self.asset_dir.join("xray.exe");
+                    self.disable_kill_switch();
+                    match KillSwitchGuard::enable(&xray_exe, bypass_lan, &server_endpoints) {
+                        Ok(guard) => {
+                            self.kill_switch = Some(guard);
+                            helper_log("SetKillSwitch enabled");
+                            (ServiceResponse::Ok { message: "Kill Switch enabled".to_string() }, false)
+                        }
+                        Err(e) => {
+                            helper_log(&format!("SetKillSwitch failed: {e}"));
+                            (ServiceResponse::Error { message: e }, false)
+                        }
+                    }
+                } else {
+                    self.disable_kill_switch();
+                    (ServiceResponse::Ok { message: "Kill Switch disabled".to_string() }, false)
+                }
+            }
             ServiceRequest::StopTun => {
                 self.stop_tun();
                 (

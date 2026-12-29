@@ -5,6 +5,7 @@ pub mod link_utils;
 pub mod model;
 pub mod parsers;
 pub mod ping;
+pub mod security;
 pub mod spoof;
 pub mod stats_client;
 pub mod storage;

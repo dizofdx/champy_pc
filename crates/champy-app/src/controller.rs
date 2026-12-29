@@ -1,14 +1,19 @@
+use crate::backend_ext::{
+    check_app_update, download_and_prepare_update, geodata_sizes, run_node_speedtest,
+    update_geodata_files, AppUpdateInfo,
+};
 use champy_core::auto_switch::{
     resolve_effective, should_switch, target_profile_id, AutoSwitchDebouncer, EffectiveNetwork,
 };
 use champy_core::ipc::{ServiceRequest, ServiceResponse, DEFAULT_SERVICE_NAME, DEFAULT_SERVICE_PIPE};
 use champy_core::link_utils::{now_millis, redact_config_json, redact_url};
 use champy_core::model::{
-    AppSettings, DailyTrafficBucket, ExitIpInfo, LossSample, Profile, RecoveryState, Subscription,
-    TrafficSample, TunnelMode, TunnelState, TunnelTelemetry, UiLanguage, BULK_PING_CONCURRENCY,
-    CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING, REGULAR_PING_CONCURRENCY,
-    SPEED_POLL_INTERVAL_MS, STANDALONE_SUBSCRIPTION_ID,
+    AppSettings, DailyTrafficBucket, ExitIpInfo, GeoDatabasePreset, LossSample, Profile,
+    RecoveryState, Subscription, TrafficSample, TunnelMode, TunnelState, TunnelTelemetry,
+    UiLanguage, BULK_PING_CONCURRENCY, CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING,
+    REGULAR_PING_CONCURRENCY, SPEED_POLL_INTERVAL_MS, STANDALONE_SUBSCRIPTION_ID,
 };
+use champy_core::security::{decrypt_backup, encrypt_backup, BackupPayloadV1};
 use champy_core::parsers::subscription::{
     decode_body, is_nested_subscription_url, parse as parse_subscription_body,
 };
@@ -31,6 +36,7 @@ use champy_win::elevation::{
 };
 use champy_win::hash::verify_runtime_assets;
 use champy_win::network::list_adapters;
+use champy_win::notifications::show_balloon_notification;
 use champy_win::pipe::{current_user_sid, send_request, send_request_with_retry};
 use champy_win::process::XrayProcess;
 use champy_win::proxy::{capture_wininet_snapshot, enable_system_proxy, restore_wininet_snapshot};
@@ -39,6 +45,7 @@ use chrono::Datelike;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -49,6 +56,7 @@ pub enum BackendCmd {
     Connect,
     Disconnect,
     SelectProfile(String),
+    SelectFastestServer,
     SaveSettings(AppSettings),
     RegenerateSpoofIdentity,
     ResetSpoofToDevice,
@@ -63,6 +71,15 @@ pub enum BackendCmd {
     PingAllVisible(Vec<String>),
     SetUiVisibility { main_visible: bool },
     FetchExitIp,
+    SetKillSwitch(bool),
+    UpdateGeodata(GeoDatabasePreset),
+    StartSpeedtest(String),
+    CancelSpeedtest,
+    SystemResume,
+    CheckAppUpdate,
+    DownloadAppUpdate(AppUpdateInfo),
+    ExportBackup { path: PathBuf, password: String },
+    ImportBackup { path: PathBuf, password: String },
     InstallService,
     UninstallService,
     Shutdown,
@@ -103,6 +120,18 @@ pub struct SharedState {
     pub exit_ip_loading: bool,
     pub exit_ip_error: Option<String>,
     pub active_tunnel_settings_dirty: bool,
+    pub kill_switch_active: bool,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
+    pub geo_updating: bool,
+    pub geo_sizes: (u64, u64),
+    pub speedtest_profile_id: Option<String>,
+    pub speedtest_results_mbps: HashMap<String, f64>,
+    pub speedtest_error: Option<String>,
+    pub update_checking: bool,
+    pub available_update: Option<AppUpdateInfo>,
+    pub update_downloading: bool,
+    pub update_status: Option<String>,
     #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
@@ -213,6 +242,18 @@ impl BackendHandle {
             exit_ip_loading: false,
             exit_ip_error: None,
             active_tunnel_settings_dirty: false,
+            kill_switch_active: false,
+            session_rx_bytes: 0,
+            session_tx_bytes: 0,
+            geo_updating: false,
+            geo_sizes: geodata_sizes(&asset_dir),
+            speedtest_profile_id: None,
+            speedtest_results_mbps: HashMap::new(),
+            speedtest_error: None,
+            update_checking: false,
+            available_update: None,
+            update_downloading: false,
+            update_status: None,
             data_dir: data_dir.clone(),
         }));
 
@@ -296,6 +337,71 @@ async fn worker_loop(
     let mut daily_dirty = false;
     let mut traffic_buf: VecDeque<TrafficSample> = VecDeque::with_capacity(420);
     let mut loss_buf: VecDeque<LossSample> = VecDeque::with_capacity(90);
+    let speedtest_cancel = Arc::new(AtomicBool::new(false));
+    let mut was_connected_before_sleep = false;
+    let mut pending_resume_at: Option<tokio::time::Instant> = None;
+
+    // One-time startup automation: auto-connect, 7-day geo check, 24h update check, expiry alerts.
+    {
+        let (auto_conn, geo_auto, geo_last, geo_preset, upd_auto, upd_last, notif_on, subs_snap) = {
+            let s = shared.lock().unwrap();
+            (
+                s.settings.connection.auto_connect_on_start,
+                s.settings.connection.geo_auto_update,
+                s.settings.connection.geo_last_updated_ms,
+                s.settings.connection.geo_preset,
+                s.settings.connection.check_updates_on_start,
+                s.settings.connection.last_update_check_ms,
+                s.settings.connection.desktop_notifications,
+                s.subscriptions.clone(),
+            )
+        };
+        let now = now_millis();
+        if auto_conn {
+            start_active(&paths, &repo, &mut active, &mut speed_tracker, &shared, logs_ring.clone(), &push_log).await;
+            debouncer.start(now);
+        }
+        if geo_auto && now.saturating_sub(geo_last) >= 7 * 86_400_000 {
+            let ad = paths.asset_dir.clone();
+            let sh = shared.clone();
+            let p_save = paths.clone();
+            let cx = ctx.clone();
+            tokio::spawn(async move {
+                if let Ok(mut s) = sh.lock() {
+                    s.geo_updating = true;
+                }
+                if let Ok(sz) = update_geodata_files(&ad, geo_preset).await {
+                    if let Ok(mut s) = sh.lock() {
+                        s.geo_sizes = sz;
+                        s.settings.connection.geo_last_updated_ms = now_millis();
+                        let _ = p_save.save_settings(&s.settings);
+                    }
+                }
+                if let Ok(mut s) = sh.lock() {
+                    s.geo_updating = false;
+                }
+                cx.request_repaint();
+            });
+        }
+        if upd_auto && now.saturating_sub(upd_last) >= 86_400_000 {
+            let sh = shared.clone();
+            let p_save = paths.clone();
+            let cx = ctx.clone();
+            tokio::spawn(async move {
+                if let Ok(res) = check_app_update().await {
+                    if let Ok(mut s) = sh.lock() {
+                        s.settings.connection.last_update_check_ms = now_millis();
+                        let _ = p_save.save_settings(&s.settings);
+                        s.available_update = res;
+                    }
+                    cx.request_repaint();
+                }
+            });
+        }
+        if notif_on {
+            maybe_notify_expiries(&paths, &shared, &subs_snap);
+        }
+    }
 
     loop {
         tokio::select! {
@@ -318,13 +424,15 @@ async fn worker_loop(
                         let (autostart_changed, routing_dirty) = {
                             let old = shared.lock().map(|s| s.settings.connection.clone()).ok();
                             let a = old.as_ref().is_some_and(|c| c.autostart_windows != new_settings.connection.autostart_windows);
-                            let r = active.is_some()
-                                && old.as_ref().is_some_and(|c| {
-                                    c.routing_mode != new_settings.connection.routing_mode
-                                        || c.bypass_lan != new_settings.connection.bypass_lan
-                                        || c.block_udp_443 != new_settings.connection.block_udp_443
-                                        || c.tun_ipv6 != new_settings.connection.tun_ipv6
-                                });
+                                let r = active.is_some()
+                                    && old.as_ref().is_some_and(|c| {
+                                        c.routing_mode != new_settings.connection.routing_mode
+                                            || c.bypass_lan != new_settings.connection.bypass_lan
+                                            || c.block_udp_443 != new_settings.connection.block_udp_443
+                                            || c.tun_ipv6 != new_settings.connection.tun_ipv6
+                                            || c.enable_fakedns != new_settings.connection.enable_fakedns
+                                            || c.tun_dns != new_settings.connection.tun_dns
+                                    });
                             (a, r)
                         };
                         if autostart_changed {
@@ -442,6 +550,7 @@ async fn worker_loop(
                             if let Some(sid) = sub_id {
                                 s.settings.connection.selected_subscription_id = sid;
                             }
+                            record_recent_profile(&mut s.settings.connection.last_used_profile_ids, &id);
                             let _ = paths.save_settings(&s.settings);
                         }
                         let _ = repo.set_profile_last_used(&id, now_millis());
@@ -449,6 +558,31 @@ async fn worker_loop(
                         if should_reconnect {
                             stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
                             start_active(&paths, &repo, &mut active, &mut speed_tracker, &shared, logs_ring.clone(), &push_log).await;
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::SelectFastestServer => {
+                        let best = repo
+                            .list_all_profiles()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|p| p.is_selectable() && p.profile_type != champy_core::ProfileType::Balancer)
+                            .filter_map(|p| p.test_delay_ms.filter(|&d| d > 0).map(|d| (d, p.id, p.remarks)))
+                            .min_by_key(|(d, _, _)| *d);
+                        if let Some((ms, id, remarks)) = best {
+                            let should_reconnect = active.is_some();
+                            if let Ok(mut s) = shared.lock() {
+                                s.settings.connection.selected_profile_id = Some(id.clone());
+                                record_recent_profile(&mut s.settings.connection.last_used_profile_ids, &id);
+                                s.status_toast = Some(format!("Выбран быстрейший: {remarks} ({ms} мс)"));
+                                let _ = paths.save_settings(&s.settings);
+                            }
+                            if should_reconnect {
+                                stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
+                                start_active(&paths, &repo, &mut active, &mut speed_tracker, &shared, logs_ring.clone(), &push_log).await;
+                            }
+                        } else if let Ok(mut s) = shared.lock() {
+                            s.status_toast = Some("Сначала выполните пинг серверов".to_string());
                         }
                         ctx.request_repaint();
                     }
@@ -680,6 +814,276 @@ async fn worker_loop(
                             ctx_ip.request_repaint();
                         });
                     }
+                    BackendCmd::SetKillSwitch(enabled) => {
+                        let (bypass_lan, endpoints) = if let Ok(mut s) = shared.lock() {
+                            s.settings.connection.kill_switch_enabled = enabled;
+                            let _ = paths.save_settings(&s.settings);
+                            let ep = active_server_endpoints(&s.settings.connection.selected_profile_id, &s.profiles);
+                            (s.settings.connection.bypass_lan, ep)
+                        } else {
+                            (true, Vec::new())
+                        };
+                        if let Some(sess) = &active {
+                            if let Some(pipe) = &sess.pipe_name {
+                                match send_request(
+                                    pipe,
+                                    &ServiceRequest::SetKillSwitch {
+                                        enabled,
+                                        bypass_lan,
+                                        server_endpoints: endpoints,
+                                    },
+                                ) {
+                                    Ok(ServiceResponse::Ok { .. }) => {
+                                        if let Ok(mut s) = shared.lock() {
+                                            s.kill_switch_active = enabled;
+                                            s.status_toast = Some(if enabled {
+                                                "Kill Switch активирован (WFP)".to_string()
+                                            } else {
+                                                "Kill Switch отключён".to_string()
+                                            });
+                                        }
+                                    }
+                                    Ok(ServiceResponse::Error { message }) | Err(message) => {
+                                        if let Ok(mut s) = shared.lock() {
+                                            s.error_banner = Some(format!("Kill Switch: {message}"));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if !enabled {
+                            if let Ok(mut s) = shared.lock() {
+                                s.kill_switch_active = false;
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::UpdateGeodata(preset) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.settings.connection.geo_preset = preset;
+                            s.geo_updating = true;
+                            let _ = paths.save_settings(&s.settings);
+                        }
+                        ctx.request_repaint();
+                        let ad = paths.asset_dir.clone();
+                        let sh = shared.clone();
+                        let p_save = paths.clone();
+                        let cx = ctx.clone();
+                        tokio::spawn(async move {
+                            let res = update_geodata_files(&ad, preset).await;
+                            if let Ok(mut s) = sh.lock() {
+                                s.geo_updating = false;
+                                match res {
+                                    Ok(sz) => {
+                                        s.geo_sizes = sz;
+                                        s.settings.connection.geo_last_updated_ms = now_millis();
+                                        let _ = p_save.save_settings(&s.settings);
+                                        s.status_toast = Some("Гео-базы geoip/geosite успешно обновлены".to_string());
+                                    }
+                                    Err(e) => {
+                                        s.error_banner = Some(format!("Ошибка обновления гео-баз: {e}"));
+                                    }
+                                }
+                            }
+                            cx.request_repaint();
+                        });
+                    }
+                    BackendCmd::StartSpeedtest(profile_id) => {
+                        if let Ok(Some(prof)) = repo.profile_by_id(&profile_id) {
+                            speedtest_cancel.store(false, Ordering::Relaxed);
+                            let cancel = speedtest_cancel.clone();
+                            let active_port = active
+                                .as_ref()
+                                .filter(|a| a.profile_id == profile_id)
+                                .map(|a| a.http_port);
+                            let ad = paths.asset_dir.clone();
+                            let dd = paths.data_dir.clone();
+                            let sh = shared.clone();
+                            let cx = ctx.clone();
+                            if let Ok(mut s) = shared.lock() {
+                                s.speedtest_profile_id = Some(profile_id.clone());
+                                s.speedtest_error = None;
+                            }
+                            cx.request_repaint();
+                            tokio::spawn(async move {
+                                let res = run_node_speedtest(&ad, &dd, &prof, active_port, cancel).await;
+                                if let Ok(mut s) = sh.lock() {
+                                    if s.speedtest_profile_id.as_deref() == Some(profile_id.as_str()) {
+                                        s.speedtest_profile_id = None;
+                                    }
+                                    match res {
+                                        Ok(mbps) => {
+                                            s.speedtest_results_mbps.insert(profile_id, mbps);
+                                            s.status_toast = Some(format!("Скорость узла: {mbps:.1} Mbps"));
+                                        }
+                                        Err(e) => {
+                                            if e.contains("отменён") {
+                                                s.speedtest_error = None;
+                                                s.status_toast = Some(e);
+                                            } else {
+                                                s.speedtest_error = Some(e.clone());
+                                                s.error_banner = Some(e);
+                                            }
+                                        }
+                                    }
+                                }
+                                cx.request_repaint();
+                            });
+                        }
+                    }
+                    BackendCmd::CancelSpeedtest => {
+                        speedtest_cancel.store(true, Ordering::Relaxed);
+                        if let Ok(mut s) = shared.lock() {
+                            s.speedtest_profile_id = None;
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::SystemResume => {
+                        let (should_reconnect, notif) = shared
+                            .lock()
+                            .map(|s| {
+                                (
+                                    s.settings.connection.auto_reconnect_on_resume,
+                                    s.settings.connection.desktop_notifications,
+                                )
+                            })
+                            .unwrap_or((false, false));
+                        if should_reconnect && (active.is_some() || was_connected_before_sleep) {
+                            was_connected_before_sleep = true;
+                            pending_resume_at = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+                            push_log("[power] System resumed; scheduling VPN reconnect in 2.5s".to_string());
+                            if notif {
+                                show_balloon_notification("champy_pc", "Восстановление соединения после сна…");
+                            }
+                        }
+                    }
+                    BackendCmd::CheckAppUpdate => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.update_checking = true;
+                            s.update_status = None;
+                        }
+                        ctx.request_repaint();
+                        let sh = shared.clone();
+                        let p_save = paths.clone();
+                        let cx = ctx.clone();
+                        tokio::spawn(async move {
+                            let res = check_app_update().await;
+                            if let Ok(mut s) = sh.lock() {
+                                s.update_checking = false;
+                                s.settings.connection.last_update_check_ms = now_millis();
+                                let _ = p_save.save_settings(&s.settings);
+                                match res {
+                                    Ok(Some(info)) => {
+                                        s.update_status = Some(format!("Доступна новая версия {}", info.tag_name));
+                                        s.available_update = Some(info);
+                                    }
+                                    Ok(None) => {
+                                        s.available_update = None;
+                                        s.update_status = Some(format!("Установлена последняя версия (v{})", env!("CARGO_PKG_VERSION")));
+                                    }
+                                    Err(e) => {
+                                        s.update_status = Some(e);
+                                    }
+                                }
+                            }
+                            cx.request_repaint();
+                        });
+                    }
+                    BackendCmd::DownloadAppUpdate(info) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.update_downloading = true;
+                            s.update_status = Some("Загрузка и проверка SHA-256…".to_string());
+                        }
+                        ctx.request_repaint();
+                        let sh = shared.clone();
+                        let cx = ctx.clone();
+                        tokio::spawn(async move {
+                            let res = download_and_prepare_update(&info).await;
+                            if let Ok(mut s) = sh.lock() {
+                                s.update_downloading = false;
+                                match res {
+                                    Ok(msg) => {
+                                        s.status_toast = Some(msg.clone());
+                                        s.update_status = Some(msg);
+                                    }
+                                    Err(e) => {
+                                        s.error_banner = Some(e.clone());
+                                        s.update_status = Some(e);
+                                    }
+                                }
+                            }
+                            cx.request_repaint();
+                        });
+                    }
+                    BackendCmd::ExportBackup { path, password } => {
+                        let settings = shared.lock().map(|s| s.settings.clone()).unwrap_or_default();
+                        let subs = repo.list_subscriptions().unwrap_or_default();
+                        let standalone = repo
+                            .list_all_profiles()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|p| {
+                                p.subscription_id.is_none()
+                                    || p.subscription_id.as_deref() == Some(STANDALONE_SUBSCRIPTION_ID)
+                            })
+                            .collect();
+                        let payload = BackupPayloadV1 {
+                            schema_version: 1,
+                            exported_at_ms: now_millis(),
+                            settings,
+                            subscriptions: subs,
+                            standalone_profiles: standalone,
+                        };
+                        match encrypt_backup(&payload, &password).and_then(|blob| {
+                            std::fs::write(&path, blob).map_err(|e| format!("write backup: {e}"))
+                        }) {
+                            Ok(()) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.status_toast = Some("Зашифрованный бэкап сохранён".to_string());
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.error_banner = Some(e);
+                                }
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    BackendCmd::ImportBackup { path, password } => {
+                        let res = std::fs::metadata(&path)
+                            .map_err(|e| format!("read meta: {e}"))
+                            .and_then(|m| {
+                                if m.len() > champy_core::security::MAX_BACKUP_FILE_BYTES as u64 + 128 {
+                                    Err("Файл бэкапа слишком велик".to_string())
+                                } else {
+                                    std::fs::read(&path).map_err(|e| format!("read backup: {e}"))
+                                }
+                            })
+                            .and_then(|bytes| decrypt_backup(&bytes, &password));
+                        match res {
+                            Ok(payload) => {
+                                let _ = paths.save_settings(&payload.settings);
+                                for sub in payload.subscriptions {
+                                    let _ = repo.upsert_subscription(&sub);
+                                }
+                                if !payload.standalone_profiles.is_empty() {
+                                    let _ = repo.insert_standalone_profiles(payload.standalone_profiles);
+                                }
+                                if let Ok(mut s) = shared.lock() {
+                                    s.settings = payload.settings;
+                                    s.status_toast = Some("Бэкап расшифрован и импортирован".to_string());
+                                }
+                                reload_db_into_shared(&repo, &shared);
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.error_banner = Some(e);
+                                }
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
                     BackendCmd::InstallService => {
                         let svc_exe = paths.asset_dir.join("champy-service.exe");
                         let sid = current_user_sid().unwrap_or_default();
@@ -733,6 +1137,8 @@ async fn worker_loop(
                                     let _ = paths.save_telemetry(&s.telemetry);
                                     s.traffic_history = traffic_buf.iter().copied().collect();
                                     if d_down > 0 || d_up > 0 {
+                                        s.session_rx_bytes = s.session_rx_bytes.saturating_add(d_down);
+                                        s.session_tx_bytes = s.session_tx_bytes.saturating_add(d_up);
                                         add_daily_bucket(&mut s.daily_traffic, today, d_down, d_up);
                                         daily_dirty = true;
                                     }
@@ -800,9 +1206,15 @@ async fn worker_loop(
                             let valid = repo.profile_by_id(&tid).ok().flatten().is_some_and(|p| p.is_selectable());
                             if valid {
                                 push_log(format!("[auto-switch] {:?} -> switching to profile {tid}", ready.transport));
-                                if let Ok(mut s) = shared.lock() {
+                                let notif = if let Ok(mut s) = shared.lock() {
                                     s.settings.connection.selected_profile_id = Some(tid.clone());
                                     let _ = paths.save_settings(&s.settings);
+                                    s.settings.connection.desktop_notifications
+                                } else {
+                                    false
+                                };
+                                if notif {
+                                    show_balloon_notification("champy_pc", "Автопереключение профиля по изменению сети");
                                 }
                                 stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
                                 start_active(&paths, &repo, &mut active, &mut speed_tracker, &shared, logs_ring.clone(), &push_log).await;
@@ -826,17 +1238,50 @@ async fn worker_loop(
                 }
             }
             _ = ui_tick.tick() => {
-                // Pull fresh logs & service state lazily
+                // Execute debounced post-resume VPN reconnect when due.
+                if let Some(due) = pending_resume_at {
+                    if tokio::time::Instant::now() >= due {
+                        pending_resume_at = None;
+                        was_connected_before_sleep = false;
+                        stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
+                        start_active(&paths, &repo, &mut active, &mut speed_tracker, &shared, logs_ring.clone(), &push_log).await;
+                        ctx.request_repaint();
+                    }
+                }
+                // Pull fresh logs, Kill Switch status & service state lazily
                 let mut combined_logs: Vec<String> = logs_ring.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default();
+                let mut svc_ks_active: Option<bool> = None;
+                let mut svc_dropped = false;
                 if let Some(sess) = &active {
                     if let Some(pipe) = &sess.pipe_name {
+                        if let Ok(ServiceResponse::Status { running, kill_switch_active, .. }) = send_request(pipe, &ServiceRequest::GetStatus) {
+                            svc_ks_active = Some(kill_switch_active);
+                            if !running {
+                                svc_dropped = true;
+                            }
+                        }
                         if let Ok(ServiceResponse::Logs { lines }) = send_request(pipe, &ServiceRequest::GetLogs) {
                             combined_logs.extend(lines);
                         }
                     }
                 }
+                let notif_drop = if svc_dropped {
+                    let mut s = shared.lock().unwrap();
+                    s.tunnel_state = TunnelState::Down;
+                    s.connected_at_ms = None;
+                    s.kill_switch_active = svc_ks_active.unwrap_or(false);
+                    s.settings.connection.desktop_notifications
+                } else {
+                    false
+                };
+                if svc_dropped && notif_drop {
+                    show_balloon_notification("champy_pc", "Соединение VPN прервалось");
+                }
                 if let Ok(mut s) = shared.lock() {
                     s.logs = combined_logs;
+                    if let Some(ks) = svc_ks_active {
+                        s.kill_switch_active = ks;
+                    }
                     s.windows_dark = is_windows_dark_mode();
                     s.windows_accent = read_windows_accent_rgb();
                     s.service_state = query_service_state(DEFAULT_SERVICE_NAME);
@@ -1012,11 +1457,19 @@ async fn start_active(
             (pipe, true)
         };
 
+        let server_endpoints: Vec<String> = if profile.profile_type == champy_core::ProfileType::Balancer {
+            members.iter().map(|m| m.server.clone()).collect()
+        } else {
+            vec![profile.server.clone()]
+        };
         let resp = send_request(
             &pipe_name,
             &ServiceRequest::StartTun {
                 config_json: built.json,
                 api_port,
+                kill_switch_enabled: conn.kill_switch_enabled,
+                bypass_lan: conn.bypass_lan,
+                server_endpoints,
             },
         );
         match resp {
@@ -1059,6 +1512,9 @@ async fn start_active(
         s.active_mode = active.as_ref().map(|a| a.mode);
         s.active_profile_id = active.as_ref().map(|a| a.profile_id.clone());
         s.connected_at_ms = Some(now_millis());
+        s.session_rx_bytes = 0;
+        s.session_tx_bytes = 0;
+        s.kill_switch_active = conn.tunnel_mode == TunnelMode::Tun && conn.kill_switch_enabled;
         s.active_tunnel_settings_dirty = false;
         s.exit_ip = None;
         s.exit_ip_error = None;
@@ -1125,12 +1581,75 @@ fn stop_active(
         s.active_mode = None;
         s.active_profile_id = None;
         s.connected_at_ms = None;
+        s.session_rx_bytes = 0;
+        s.session_tx_bytes = 0;
+        s.kill_switch_active = false;
         s.active_tunnel_settings_dirty = false;
         s.exit_ip = None;
         s.exit_ip_loading = false;
         s.exit_ip_error = None;
         s.telemetry.reset(now_millis());
         let _ = paths.save_telemetry(&s.telemetry);
+    }
+}
+
+fn record_recent_profile(list: &mut Vec<String>, id: &str) {
+    list.retain(|x| x != id);
+    list.insert(0, id.to_string());
+    list.truncate(5);
+}
+
+fn active_server_endpoints(selected_id: &Option<String>, profiles: &[Profile]) -> Vec<String> {
+    let Some(id) = selected_id.as_deref() else {
+        return Vec::new();
+    };
+    let Some(p) = profiles.iter().find(|pr| pr.id == id) else {
+        return Vec::new();
+    };
+    if p.profile_type == champy_core::ProfileType::Balancer {
+        resolve_balancer_members(p, profiles)
+            .into_iter()
+            .map(|m| m.server)
+            .collect()
+    } else {
+        vec![p.server.clone()]
+    }
+}
+
+fn maybe_notify_expiries(paths: &AppPaths, shared: &Arc<Mutex<SharedState>>, subs: &[Subscription]) {
+    let now_s = champy_core::link_utils::now_epoch_seconds();
+    let now_ms = now_millis();
+    let mut alerts = Vec::new();
+    if let Ok(mut s) = shared.lock() {
+        let mut changed = false;
+        for sub in subs {
+            if sub.expire_epoch_seconds <= now_s {
+                continue;
+            }
+            let days_left = (sub.expire_epoch_seconds - now_s) / 86_400;
+            let bucket = if days_left <= 1 {
+                Some("1d")
+            } else if days_left <= 3 {
+                Some("3d")
+            } else {
+                None
+            };
+            if let Some(b) = bucket {
+                let key = format!("{}:{b}", sub.id);
+                let last = s.settings.connection.notified_expiry_keys.get(&key).copied().unwrap_or(0);
+                if now_ms.saturating_sub(last) >= 86_400_000 {
+                    s.settings.connection.notified_expiry_keys.insert(key, now_ms);
+                    changed = true;
+                    alerts.push(format!("Подписка «{}» истекает через ~{} дн.", sub.name, days_left.max(1)));
+                }
+            }
+        }
+        if changed {
+            let _ = paths.save_settings(&s.settings);
+        }
+    }
+    for msg in alerts {
+        show_balloon_notification("champy_pc", &msg);
     }
 }
 

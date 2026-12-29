@@ -9,16 +9,29 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowLongPtrW, IsZoomed, PostMessageW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE,
-    HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO,
-    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WS_CAPTION, WS_MAXIMIZEBOX,
+    ShowWindow, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_COPYDATA, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_STYLECHANGING, WS_CAPTION, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
+
+pub const COPYDATA_IMPORT_URI: usize = 0xC4A3_0001;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+#[derive(Debug, Clone)]
+pub enum NativeWindowEvent {
+    SystemResume,
+    Hotkey(i32),
+    ImportUri(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeBackdrop {
@@ -41,6 +54,8 @@ pub struct HitTestRegions {
     /// Tracks button currently hovered via non-client messages (e.g. Win11 Snap Layouts popup).
     pub nc_hovered: Option<NcButton>,
     pub nc_pressed: Option<NcButton>,
+    /// Native Win32 events queued by the window subclass (resume, global hotkey, WM_COPYDATA URI).
+    pub pending_events: Vec<NativeWindowEvent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +130,22 @@ pub fn apply_system_backdrop(hwnd_raw: isize, backdrop: NativeBackdrop, dark: bo
     let full_sheet = backdrop != NativeBackdrop::None;
     apply_dwm_chrome(hwnd_raw, dark, full_sheet);
     unsafe {
+        // Ensure winit never leaves WS_CAPTION active (which paints native titlebar & buttons
+        // underneath transparent Mica/Acrylic client areas).
+        let old_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let new_style = (old_style | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU) & !WS_CAPTION;
+        if new_style != old_style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
         let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
@@ -178,6 +209,13 @@ unsafe extern "system" fn snap_subclass_proc(
 ) -> LRESULT {
     let regions_arc = unsafe { &*(dw_ref as *const Arc<Mutex<HitTestRegions>>) };
     match umsg {
+        WM_STYLECHANGING => {
+            if wparam == GWL_STYLE as usize {
+                let st = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+                st.styleNew = (st.styleNew | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU) & !WS_CAPTION;
+                return 0;
+            }
+        }
         WM_NCCALCSIZE => {
             if wparam != 0 {
                 // Adjust maximized rect strictly to monitor work area so the window
@@ -333,6 +371,32 @@ unsafe extern "system" fn snap_subclass_proc(
                 }
                 return 0;
             }
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                if let Ok(mut r) = regions_arc.lock() {
+                    r.pending_events.push(NativeWindowEvent::SystemResume);
+                }
+            }
+        }
+        WM_HOTKEY => {
+            if let Ok(mut r) = regions_arc.lock() {
+                r.pending_events.push(NativeWindowEvent::Hotkey(wparam as i32));
+            }
+            return 0;
+        }
+        WM_COPYDATA => {
+            let cds = unsafe { *(lparam as *const COPYDATASTRUCT) };
+            if cds.dwData == COPYDATA_IMPORT_URI && !cds.lpData.is_null() && cds.cbData > 0 && cds.cbData <= 16 * 1024 {
+                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+                if let Ok(uri) = std::str::from_utf8(bytes) {
+                    if let Ok(mut r) = regions_arc.lock() {
+                        r.pending_events.push(NativeWindowEvent::ImportUri(uri.to_string()));
+                    }
+                    return 1;
+                }
+            }
+            return 0;
         }
         WM_NCDESTROY => {
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(snap_subclass_proc), 0xC4A3_9101) };

@@ -1,23 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backend_ext;
 mod controller;
 mod ui;
 
-use champy_core::model::{FontChoice, IconStyle, SurfaceMaterial, ThemeMode, TunnelMode};
+use champy_core::model::{FontChoice, IconStyle, Profile, ProfileType, RoutingMode, SurfaceMaterial, ThemeMode, TunnelMode};
+use champy_core::security::classify_import_uri;
 use champy_win::accent::{is_windows_dark_mode, read_windows_accent_rgb};
 use champy_win::single_instance::SingleInstanceGuard;
 use champy_win::window::{apply_system_backdrop, install_snap_subclass, HitTestRegions, NativeBackdrop};
 use controller::BackendHandle;
 use egui::{FontData, FontDefinitions, FontFamily};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use ui::{widgets, ChampyApp, TrayAction};
 
 fn main() -> eframe::Result<()> {
-    // Enforce single instance BEFORE creating tray or window (native Win32 Named Mutex).
-    let Some(single_instance) = SingleInstanceGuard::acquire_or_signal_existing() else {
+    let startup_uri = std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && classify_import_uri(a).is_some());
+
+    // Enforce single instance BEFORE creating tray or window (native Win32 Named Mutex + WM_COPYDATA URI).
+    let Some(single_instance) = SingleInstanceGuard::acquire_or_signal_existing_with_uri(startup_uri.as_deref()) else {
         return Ok(());
     };
 
@@ -65,7 +72,8 @@ fn main() -> eframe::Result<()> {
     let initial_icon_rgba =
         widgets::build_app_icon_rgba(initial_ui_cfg.icon_style, false, initial_accent_rgb, 32);
 
-    let tray_icon = build_tray(tray_tx, ui_ctx_slot.clone(), &initial_icon_rgba);
+    let tray_actions: Arc<Mutex<HashMap<MenuId, TrayAction>>> = Arc::new(Mutex::new(HashMap::new()));
+    let tray_icon = build_tray(tray_tx, tray_actions.clone(), ui_ctx_slot.clone(), &initial_icon_rgba);
     let hit_regions = Arc::new(Mutex::new(HitTestRegions::default()));
     let hit_regions_cc = hit_regions.clone();
 
@@ -125,6 +133,8 @@ fn main() -> eframe::Result<()> {
                 backend,
                 tray_rx,
                 tray_icon,
+                tray_actions,
+                startup_uri,
                 start_minimized,
                 initial_font,
                 hwnd_raw,
@@ -200,47 +210,123 @@ pub fn install_fonts(ctx: &egui::Context, choice: FontChoice) {
     ctx.set_fonts(fonts);
 }
 
+pub fn rebuild_tray_menu(
+    tray: &mut TrayIcon,
+    action_map: &Arc<Mutex<HashMap<MenuId, TrayAction>>>,
+    selected_profile_id: Option<&str>,
+    profiles: &[Profile],
+    recent_ids: &[String],
+    routing_mode: RoutingMode,
+    tunnel_mode: TunnelMode,
+) {
+    let menu = Menu::new();
+    let mut map: HashMap<MenuId, TrayAction> = HashMap::new();
+
+    let item_show = MenuItem::new("Показать champy_pc", true, None);
+    let item_toggle = MenuItem::new("Подключить / Отключить", true, None);
+    map.insert(item_show.id().clone(), TrayAction::ShowMain);
+    map.insert(item_toggle.id().clone(), TrayAction::ToggleConnect);
+
+    let sub_mode = Submenu::new("Режим туннеля", true);
+    let m_proxy = CheckMenuItem::new("System Proxy", true, tunnel_mode == TunnelMode::SystemProxy, None);
+    let m_tun = CheckMenuItem::new("Native TUN", true, tunnel_mode == TunnelMode::Tun, None);
+    map.insert(m_proxy.id().clone(), TrayAction::SwitchMode(TunnelMode::SystemProxy));
+    map.insert(m_tun.id().clone(), TrayAction::SwitchMode(TunnelMode::Tun));
+    let _ = sub_mode.append(&m_proxy);
+    let _ = sub_mode.append(&m_tun);
+
+    let sub_route = Submenu::new("Маршрутизация", true);
+    for (rm, lbl) in [
+        (RoutingMode::BypassRu, "Обход РФ"),
+        (RoutingMode::Disabled, "Весь трафик"),
+        (RoutingMode::Global, "По подписке"),
+    ] {
+        let mi = CheckMenuItem::new(lbl, true, routing_mode == rm, None);
+        map.insert(mi.id().clone(), TrayAction::SwitchRouting(rm));
+        let _ = sub_route.append(&mi);
+    }
+
+    let sub_srv = Submenu::new("Сервер", true);
+    let mut added_ids: Vec<String> = Vec::new();
+    for p in profiles.iter().filter(|p| p.profile_type == ProfileType::Balancer && p.is_selectable()).take(2) {
+        let label = champy_core::link_utils::strip_flags_from_remarks(&p.remarks);
+        let mi = CheckMenuItem::new(label, true, selected_profile_id == Some(p.id.as_str()), None);
+        map.insert(mi.id().clone(), TrayAction::SelectProfile(p.id.clone()));
+        let _ = sub_srv.append(&mi);
+        added_ids.push(p.id.clone());
+    }
+    let pinned_items: Vec<&Profile> = profiles
+        .iter()
+        .filter(|p| p.pinned && p.is_selectable() && !added_ids.contains(&p.id))
+        .take(5)
+        .collect();
+    for p in pinned_items {
+        let label = format!("★ {}", champy_core::link_utils::strip_flags_from_remarks(&p.remarks));
+        let mi = CheckMenuItem::new(label, true, selected_profile_id == Some(p.id.as_str()), None);
+        map.insert(mi.id().clone(), TrayAction::SelectProfile(p.id.clone()));
+        let _ = sub_srv.append(&mi);
+        added_ids.push(p.id.clone());
+    }
+    for rid in recent_ids.iter().take(5) {
+        if added_ids.contains(rid) {
+            continue;
+        }
+        if let Some(p) = profiles.iter().find(|p| &p.id == rid && p.is_selectable()) {
+            let label = champy_core::link_utils::strip_flags_from_remarks(&p.remarks);
+            let mi = CheckMenuItem::new(label, true, selected_profile_id == Some(p.id.as_str()), None);
+            map.insert(mi.id().clone(), TrayAction::SelectProfile(p.id.clone()));
+            let _ = sub_srv.append(&mi);
+            added_ids.push(p.id.clone());
+        }
+    }
+    if added_ids.is_empty() {
+        let empty = MenuItem::new("Нет серверов", false, None);
+        let _ = sub_srv.append(&empty);
+    }
+
+    let item_quit = MenuItem::new("Выход", true, None);
+    map.insert(item_quit.id().clone(), TrayAction::Quit);
+
+    let _ = menu.append(&item_show);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&item_toggle);
+    let _ = menu.append(&sub_srv);
+    let _ = menu.append(&sub_route);
+    let _ = menu.append(&sub_mode);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&item_quit);
+
+    if let Ok(mut g) = action_map.lock() {
+        *g = map;
+    }
+    tray.set_menu(Some(Box::new(menu)));
+}
+
 fn build_tray(
     tx: mpsc::Sender<TrayAction>,
+    action_map: Arc<Mutex<HashMap<MenuId, TrayAction>>>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     icon_rgba: &[u8],
 ) -> Option<TrayIcon> {
     let menu = Menu::new();
     let item_show = MenuItem::new("Показать champy_pc", true, None);
     let item_toggle = MenuItem::new("Подключить / Отключить", true, None);
-    let item_proxy = MenuItem::new("Режим: System Proxy", true, None);
-    let item_tun = MenuItem::new("Режим: Native TUN", true, None);
     let item_quit = MenuItem::new("Выход", true, None);
-
     let _ = menu.append(&item_show);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_toggle);
-    let _ = menu.append(&item_proxy);
-    let _ = menu.append(&item_tun);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
-
-    let id_show = item_show.id().clone();
-    let id_toggle = item_toggle.id().clone();
-    let id_proxy = item_proxy.id().clone();
-    let id_tun = item_tun.id().clone();
-    let id_quit = item_quit.id().clone();
+    if let Ok(mut g) = action_map.lock() {
+        g.insert(item_show.id().clone(), TrayAction::ShowMain);
+        g.insert(item_toggle.id().clone(), TrayAction::ToggleConnect);
+        g.insert(item_quit.id().clone(), TrayAction::Quit);
+    }
 
     std::thread::spawn(move || {
         while let Ok(event) = MenuEvent::receiver().recv() {
-            let act = if event.id == id_show {
-                TrayAction::ShowMain
-            } else if event.id == id_toggle {
-                TrayAction::ToggleConnect
-            } else if event.id == id_proxy {
-                TrayAction::SwitchMode(TunnelMode::SystemProxy)
-            } else if event.id == id_tun {
-                TrayAction::SwitchMode(TunnelMode::Tun)
-            } else if event.id == id_quit {
-                TrayAction::Quit
-            } else {
-                continue;
-            };
+            let act = action_map.lock().ok().and_then(|m| m.get(&event.id).cloned());
+            let Some(act) = act else { continue };
             if tx.send(act).is_err() {
                 break;
             }

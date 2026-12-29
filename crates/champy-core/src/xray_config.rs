@@ -61,6 +61,7 @@ pub fn build_full(
     };
     let tun_enabled = settings.tunnel_mode == TunnelMode::Tun;
 
+    let use_fakedns = settings.enable_fakedns;
     let mut inbounds = vec![
         // Windows WinINet System Proxy requires a dedicated HTTP inbound (Xray has no `mixed` inbound).
         json!({
@@ -72,7 +73,7 @@ pub fn build_full(
                 "allowTransparent": false,
                 "userLevel": USER_LEVEL
             },
-            "sniffing": sniffing_obj()
+            "sniffing": sniffing_obj(use_fakedns)
         }),
         json!({
             "tag": SOCKS_TAG,
@@ -84,9 +85,28 @@ pub fn build_full(
                 "udp": true,
                 "userLevel": USER_LEVEL
             },
-            "sniffing": sniffing_obj()
+            "sniffing": sniffing_obj(use_fakedns)
         }),
     ];
+
+    let validated_dns: Vec<String> = settings
+        .tun_dns
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| crate::model::validate_dns_server(s))
+        .collect();
+    let tun_ip_dns: Vec<String> = {
+        let ips: Vec<String> = validated_dns
+            .iter()
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+            .cloned()
+            .collect();
+        if ips.is_empty() {
+            vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
+        } else {
+            ips
+        }
+    };
 
     if tun_enabled {
         let mut routing_table = vec!["0.0.0.0/0".to_string()];
@@ -98,21 +118,12 @@ pub fn build_full(
         if use_ipv6 {
             gateway.push("fc00:89::1/64".to_string());
         }
-        let mut dns_servers: Vec<String> = settings
-            .tun_dns
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if dns_servers.is_empty() {
-            dns_servers = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
-        }
         let mut tun_settings = Map::new();
         tun_settings.insert("name".to_string(), json!(DEFAULT_TUN_NAME));
         tun_settings.insert("desc".to_string(), json!(DEFAULT_TUN_DESC));
         tun_settings.insert("mtu".to_string(), json!(if settings.tun_mtu >= 1200 { settings.tun_mtu } else { DEFAULT_TUN_MTU }));
         tun_settings.insert("gateway".to_string(), json!(gateway));
-        tun_settings.insert("dns".to_string(), json!(dns_servers));
+        tun_settings.insert("dns".to_string(), json!(tun_ip_dns));
         tun_settings.insert("userLevel".to_string(), json!(USER_LEVEL));
         tun_settings.insert("autoSystemRoutingTable".to_string(), json!(routing_table));
         tun_settings.insert("autoOutboundsInterface".to_string(), json!("auto"));
@@ -131,7 +142,7 @@ pub fn build_full(
             "tag": TUN_TAG,
             "protocol": "tun",
             "settings": Value::Object(tun_settings),
-            "sniffing": sniffing_obj()
+            "sniffing": sniffing_obj(use_fakedns)
         }));
     }
 
@@ -158,14 +169,25 @@ pub fn build_full(
 
     let routing = build_routing(profile, settings, is_balancer, &strategy);
 
-    // For Windows TUN with WFP DNS protection, keep external public DNS servers so Xray's own
-    // built-in DNS does not loop back through a blocked interface. Use localhost first only
-    // when TUN is off or WireGuard needs local endpoint lookup.
-    let dns_list = if tun_enabled && settings.wfp_leak_preset != WfpLeakPreset::Off {
-        json!(["1.1.1.1", "8.8.8.8"])
+    // Build DNS servers list honoring user presets/DoH/DoT and optional FakeDNS.
+    // Keep external servers first when TUN WFP DNS protection is active so DNS never loops.
+    let mut dns_servers: Vec<Value> = Vec::new();
+    if use_fakedns {
+        // FakeDNS sits first, while LAN and bypassed regions keep real direct DNS rules.
+        dns_servers.push(json!("fakedns"));
+    }
+    if !(tun_enabled && settings.wfp_leak_preset != WfpLeakPreset::Off) && !use_fakedns {
+        dns_servers.push(json!("localhost"));
+    }
+    if validated_dns.is_empty() {
+        dns_servers.push(json!("1.1.1.1"));
+        dns_servers.push(json!("8.8.8.8"));
     } else {
-        json!(["localhost", "1.1.1.1", "8.8.8.8"])
-    };
+        for srv in &validated_dns {
+            dns_servers.push(json!(srv));
+        }
+    }
+    let dns_list = Value::Array(dns_servers);
 
     let mut root = json!({
         "stats": {},
@@ -200,6 +222,18 @@ pub fn build_full(
             "servers": dns_list
         }
     });
+
+    if use_fakedns {
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert(
+                "fakedns".to_string(),
+                json!([{
+                    "ipPool": "198.18.0.0/15",
+                    "poolSize": 65535
+                }]),
+            );
+        }
+    }
 
     if is_balancer && matches!(strategy.as_str(), "leastping" | "leastload") {
         let probe_url = if settings.delay_test_url.trim().is_empty() {
@@ -880,10 +914,15 @@ fn is_ip_or_cidr(entry: &str) -> bool {
     ip_part.parse::<std::net::IpAddr>().is_ok()
 }
 
-fn sniffing_obj() -> Value {
+fn sniffing_obj(enable_fakedns: bool) -> Value {
+    let dest = if enable_fakedns {
+        json!(["http", "tls", "quic", "fakedns"])
+    } else {
+        json!(["http", "tls", "quic"])
+    };
     json!({
         "enabled": true,
-        "destOverride": ["http", "tls", "quic"]
+        "destOverride": dest
     })
 }
 
@@ -954,5 +993,28 @@ mod tests {
         assert_eq!(ob["streamSettings"]["finalmask"]["udp"][0]["type"], "salamander");
         assert_eq!(ob["streamSettings"]["finalmask"]["udp"][1]["type"], "udphop");
         assert_eq!(ob["streamSettings"]["finalmask"]["quicParams"]["brutalUp"], "40 mbps");
+    }
+
+    #[test]
+    fn builds_fakedns_and_doh_dns_config() {
+        let p = crate::parsers::links::parse_link("trojan://pw@example.com:443?sni=example.com#T").unwrap();
+        let mut s = ConnectionSettings::default();
+        s.tunnel_mode = TunnelMode::Tun;
+        s.enable_fakedns = true;
+        s.tun_dns = vec![
+            "https://dns.quad9.net/dns-query".to_string(),
+            "1.1.1.1".to_string(),
+        ];
+        let built = build_full(&p, &[], &s, 10809, 10808, 10085, false).unwrap();
+        let v: Value = serde_json::from_str(&built.json).unwrap();
+        assert_eq!(v["fakedns"][0]["ipPool"], "198.18.0.0/15");
+        assert_eq!(v["dns"]["servers"][0], "fakedns");
+        assert_eq!(v["dns"]["servers"][1], "https://dns.quad9.net/dns-query");
+        // TUN settings.dns must contain IP addresses only (no raw DoH URL).
+        assert_eq!(v["inbounds"][2]["settings"]["dns"], json!(["1.1.1.1"]));
+        assert_eq!(
+            v["inbounds"][2]["sniffing"]["destOverride"],
+            json!(["http", "tls", "quic", "fakedns"])
+        );
     }
 }

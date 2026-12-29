@@ -9,6 +9,20 @@ use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rec
 
 const WINDOW_MS: i64 = 15 * 60_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelFilter {
+    All,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Default for LogLevelFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_stats_tab(
     ui: &mut egui::Ui,
@@ -19,6 +33,8 @@ pub fn render_stats_tab(
     fade_bg: &FadeBackdrop,
     logs_expanded: &mut bool,
     show_config_json: &mut bool,
+    log_search: &mut String,
+    log_level: &mut LogLevelFilter,
     motion_scale: f32,
     extra_bottom_pad: f32,
 ) {
@@ -355,17 +371,46 @@ pub fn render_stats_tab(
                     }
                     if icon_square_btn(
                         ui,
+                        Icon::DownloadFile,
+                        p.surface_high,
+                        p.surface_highest,
+                        p.on_surface,
+                        34.0,
+                        if ru { "Сохранить санитизированные логи в .txt" } else { "Save sanitized logs to .txt" },
+                    )
+                    .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Text Log", &["txt"])
+                            .set_file_name("champy-logs-sanitized.txt")
+                            .save_file()
+                        {
+                            let body = filter_logs(&st.logs, log_search, *log_level)
+                                .into_iter()
+                                .map(|l| champy_core::security::sanitize_log_line(l))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let _ = std::fs::write(path, body);
+                        }
+                    }
+                    if icon_square_btn(
+                        ui,
                         Icon::Copy,
                         p.surface_high,
                         p.surface_highest,
                         p.on_surface,
                         34.0,
-                        if ru { "Копировать логи" } else { "Copy logs" },
+                        if ru { "Копировать логи (очищенные)" } else { "Copy sanitized logs" },
                     )
                     .clicked()
                     {
+                        let body = filter_logs(&st.logs, log_search, *log_level)
+                            .into_iter()
+                            .map(|l| champy_core::security::sanitize_log_line(l))
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(st.logs.join("\n"));
+                            let _ = cb.set_text(body);
                         }
                     }
                 });
@@ -384,19 +429,53 @@ pub fn render_stats_tab(
                 ui.add_space(10.0 * open_t);
                 ui.scope(|ui| {
                     ui.set_opacity(open_t);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        ui.add(
+                            egui::TextEdit::singleline(log_search)
+                                .hint_text(if ru { "Поиск по логам…" } else { "Filter logs…" })
+                                .desired_width(210.0),
+                        );
+                        for (lvl, lbl) in [
+                            (LogLevelFilter::All, "All"),
+                            (LogLevelFilter::Info, "Info"),
+                            (LogLevelFilter::Warn, "Warning"),
+                            (LogLevelFilter::Error, "Error"),
+                        ] {
+                            let sel = *log_level == lvl;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(if sel { p.on_primary } else { p.on_surface_muted }),
+                                    )
+                                    .fill(if sel { p.primary } else { p.surface_high })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(12)),
+                                )
+                                .clicked()
+                            {
+                                *log_level = lvl;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let filtered = filter_logs(&st.logs, log_search, *log_level);
                 egui::ScrollArea::vertical()
                     .id_salt("core_logs_scroll")
                     .max_height(260.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        if st.logs.is_empty() {
+                        if filtered.is_empty() {
                             ui.label(
-                                RichText::new(if ru { "Записей пока нет" } else { "No log entries yet" })
+                                RichText::new(if ru { "Записей не найдено" } else { "No matching log entries" })
                                     .size(11.5)
                                     .color(p.on_surface_subtle),
                             );
                         }
-                        for line in &st.logs {
+                        for line in filtered {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(line)
@@ -457,6 +536,22 @@ pub fn render_stats_tab(
         ui.add_space(28.0 + extra_bottom_pad);
     });
     paint_scroll_edge_fade(ui.painter(), &scroll_out, fade_bg);
+}
+
+fn filter_logs<'a>(logs: &'a [String], search: &str, level: LogLevelFilter) -> Vec<&'a String> {
+    let q = search.trim().to_ascii_lowercase();
+    logs.iter()
+        .filter(|line| {
+            let low = line.to_ascii_lowercase();
+            let lvl_ok = match level {
+                LogLevelFilter::All => true,
+                LogLevelFilter::Info => !low.contains("warn") && !low.contains("err") && !low.contains("fail"),
+                LogLevelFilter::Warn => low.contains("warn"),
+                LogLevelFilter::Error => low.contains("err") || low.contains("fail"),
+            };
+            lvl_ok && (q.is_empty() || low.contains(&q))
+        })
+        .collect()
 }
 
 fn draw_legend_pill(ui: &mut egui::Ui, color: Color32, name: &str, value: &str, p: &M3Palette) {

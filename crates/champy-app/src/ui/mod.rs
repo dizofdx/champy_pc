@@ -1,6 +1,7 @@
 pub mod flags;
 pub mod icons;
 pub mod kawase_blur;
+pub mod modals;
 pub mod stats;
 pub mod theme;
 pub mod wallpaper;
@@ -10,19 +11,26 @@ use crate::controller::{BackendCmd, BackendHandle, SharedState};
 use champy_core::auto_switch::PhysicalTransport;
 use champy_core::link_utils::{extract_country_code, now_epoch_seconds, now_millis, strip_flags_from_remarks};
 use champy_core::model::{
-    format_rate_bps, ping_tier, snap_ui_scale, Accent, AppSettings, FlagStyle, FontChoice,
-    GreetingMode, HeadingFontStyle, IconStyle, NavStyle, PingTier, ProcessSplitMode, Profile,
-    ProfileType, RoutingMode, ServersSort, SpoofMode, Subscription, SurfaceMaterial, ThemeMode,
-    ThemePresetV1, TunnelMode, TunnelState, UiLanguage, WallpaperFit, WfpLeakPreset, PING_FAILED,
-    PING_MEASURING, STANDALONE_SUBSCRIPTION_ID,
+    format_bytes_binary, format_rate_bps, is_light_hour, normalize_bento_order, ping_tier,
+    snap_ui_scale, validate_dns_server, Accent, AppSettings, BentoBlock, DnsPreset, FlagStyle,
+    FontChoice, GeoDatabasePreset, GreetingMode, HeadingFontStyle, IconStyle, NavStyle, PingTier,
+    ProcessSplitMode, Profile, ProfileType, RoutingMode, ServersSort, SpoofMode, Subscription,
+    SurfaceMaterial, ThemeMode, ThemePresetV1, TunnelMode, TunnelState, UiLanguage, WallpaperFit,
+    WfpLeakPreset, PING_FAILED, PING_MEASURING, STANDALONE_SUBSCRIPTION_ID,
 };
+use champy_core::security::{classify_import_uri, profile_to_share_link, ImportKind};
 use champy_core::spoof::SpoofField;
 use champy_core::storage::{filter_and_sort_profiles, resolve_balancer_members};
 use champy_core::sub_headers::format_subscription_info;
 use champy_win::elevation::ServiceInstallState;
+use champy_win::hotkeys::{
+    register_global_hotkey, unregister_global_hotkey, HOTKEY_ID_FASTEST_SERVER,
+    HOTKEY_ID_TOGGLE_VPN,
+};
+use champy_win::process_picker::list_running_processes;
 use champy_win::window::{
     apply_system_backdrop, is_window_maximized, make_hit_rect, HitTestRegions, NativeBackdrop,
-    NcButton,
+    NativeWindowEvent, NcButton,
 };
 use chrono::{Local, TimeZone, Timelike};
 use egui::epaint::{Mesh, Vertex};
@@ -54,10 +62,13 @@ pub enum SettingsSubTab {
     About,
 }
 
+#[derive(Clone)]
 pub enum TrayAction {
     ShowMain,
     ToggleConnect,
     SwitchMode(TunnelMode),
+    SwitchRouting(RoutingMode),
+    SelectProfile(String),
     Quit,
 }
 
@@ -66,6 +77,7 @@ pub struct FadeBackdrop {
     pub canvas: Color32,
     pub scrim: f32,
     pub wallpaper: Option<FrostedBg>,
+    pub transparent_mica: bool,
 }
 
 /// Pre-blurred wallpaper snapshot mapped to the root window rect so any card or sidebar
@@ -124,17 +136,32 @@ pub struct ChampyApp {
     pub quitting: bool,
     pub tray_rx: std::sync::mpsc::Receiver<TrayAction>,
     _tray_keepalive: Option<tray_icon::TrayIcon>,
+    tray_actions: Arc<Mutex<HashMap<tray_icon::menu::MenuId, TrayAction>>>,
+    last_tray_sig: String,
     hwnd_raw: isize,
     hit_regions: Arc<Mutex<HitTestRegions>>,
     snap_installed: bool,
     initial_transparent: bool,
     last_applied_backdrop: Option<(SurfaceMaterial, bool)>,
-    last_icon_state: Option<(IconStyle, bool, [u8; 3])>,
+    last_icon_state: Option<(IconStyle, bool, [u8; 3], u8)>,
     last_ui_scale: f32,
     last_specular: bool,
+    last_hotkeys: Option<(String, String)>,
+    hotkey_error: Option<String>,
+    pending_startup_uri: Option<String>,
     show_theme_import_modal: bool,
     theme_import_buf: String,
     theme_export_name: String,
+    process_picker: modals::ProcessPickerState,
+    qr_modal: modals::QrModalState,
+    backup_modal: modals::BackupModalState,
+    show_update_modal: bool,
+    dns_custom_buf: String,
+    dns_synced: bool,
+    log_search: String,
+    log_level: stats::LogLevelFilter,
+    compact_window: bool,
+    saved_window_size: [f32; 2],
     installed_font: FontChoice,
     flag_cache: FlagCache,
     wallpaper: WallpaperEngine,
@@ -148,6 +175,8 @@ impl ChampyApp {
         backend: BackendHandle,
         tray_rx: std::sync::mpsc::Receiver<TrayAction>,
         tray_keepalive: Option<tray_icon::TrayIcon>,
+        tray_actions: Arc<Mutex<HashMap<tray_icon::menu::MenuId, TrayAction>>>,
+        startup_uri: Option<String>,
         start_minimized: bool,
         initial_font: FontChoice,
         hwnd_raw: isize,
@@ -191,6 +220,8 @@ impl ChampyApp {
             quitting: false,
             tray_rx,
             _tray_keepalive: tray_keepalive,
+            tray_actions,
+            last_tray_sig: String::new(),
             hwnd_raw,
             hit_regions,
             snap_installed,
@@ -199,9 +230,22 @@ impl ChampyApp {
             last_icon_state: None,
             last_ui_scale: 0.0,
             last_specular: true,
+            last_hotkeys: None,
+            hotkey_error: None,
+            pending_startup_uri: startup_uri,
             show_theme_import_modal: false,
             theme_import_buf: String::new(),
             theme_export_name: "My Chumpy Theme".to_string(),
+            process_picker: modals::ProcessPickerState::default(),
+            qr_modal: modals::QrModalState::default(),
+            backup_modal: modals::BackupModalState::default(),
+            show_update_modal: false,
+            dns_custom_buf: String::new(),
+            dns_synced: false,
+            log_search: String::new(),
+            log_level: stats::LogLevelFilter::default(),
+            compact_window: false,
+            saved_window_size: [1080.0, 700.0],
             installed_font: initial_font,
             flag_cache: FlagCache::default(),
             wallpaper: WallpaperEngine::default(),
@@ -315,6 +359,44 @@ impl ChampyApp {
             );
         }
 
+        // Compact vertical window mode toggle (`420x680` <-> previous size)
+        let compact_rect = Rect::from_min_size(pos2(min_rect.left() - btn_w, bar_rect.top()), vec2(btn_w, bar_h));
+        let r_compact = ui.interact(compact_rect, egui::Id::unique("cap_btn_compact"), Sense::click());
+        if r_compact.hovered() {
+            ui.painter().rect_filled(compact_rect, CornerRadius::ZERO, p.on_surface.linear_multiply(0.10));
+        }
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(compact_rect.center(), Vec2::splat(13.0)),
+            Icon::CompactPanel,
+            if self.compact_window { p.primary } else { p.on_surface_muted },
+        );
+        if r_compact
+            .on_hover_text(if self.compact_window {
+                if ru { "Обычный размер окна" } else { "Normal window size" }
+            } else if ru {
+                "Компактный режим (420×680)"
+            } else {
+                "Compact mode (420×680)"
+            })
+            .clicked()
+        {
+            if !self.compact_window {
+                let sz = ctx.input(|i| i.viewport().inner_rect.map(|r| [r.width(), r.height()]).unwrap_or([1080.0, 700.0]));
+                self.saved_window_size = sz;
+                self.compact_window = true;
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(380.0, 560.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(420.0, 680.0)));
+            } else {
+                self.compact_window = false;
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(880.0, 600.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                    self.saved_window_size[0].max(880.0),
+                    self.saved_window_size[1].max(600.0),
+                )));
+            }
+        }
+
         // Update physical hit-test regions for Win32 SetWindowSubclass (Win11 Snap Layouts!)
         if let Ok(mut hr) = self.hit_regions.lock() {
             hr.titlebar_height_px = (bar_h * ppp).round() as i32;
@@ -323,6 +405,7 @@ impl ChampyApp {
             hr.max_btn = Some(make_hit_rect(max_rect.left(), max_rect.top(), max_rect.right(), max_rect.bottom(), ppp));
             hr.close_btn = Some(make_hit_rect(close_rect.left(), close_rect.top(), close_rect.right(), close_rect.bottom(), ppp));
             hr.drag_excluded.clear();
+            hr.drag_excluded.push(make_hit_rect(compact_rect.left(), compact_rect.top(), compact_rect.right(), compact_rect.bottom(), ppp));
         }
 
         let draw_cap_btn = |rect: Rect, kind: NcButton, icon: Icon, is_close: bool| -> egui::Response {
@@ -400,6 +483,15 @@ impl ChampyApp {
                     s.connection.tunnel_mode = m;
                     snap.settings = s.clone();
                     self.backend.send(BackendCmd::SaveSettings(s));
+                }
+                TrayAction::SwitchRouting(rm) => {
+                    let mut s = snap.settings.clone();
+                    s.connection.routing_mode = rm;
+                    snap.settings = s.clone();
+                    self.backend.send(BackendCmd::SaveSettings(s));
+                }
+                TrayAction::SelectProfile(id) => {
+                    self.backend.send(BackendCmd::SelectProfile(id));
                 }
                 TrayAction::Quit => {
                     self.quitting = true;
@@ -662,7 +754,7 @@ impl ChampyApp {
             "00:00:00".to_string()
         };
 
-        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = egui::ScrollArea::vertical().id_salt("home_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(6.0);
             if st.settings.ui.greeting_mode != GreetingMode::Hidden {
                 ui.label(RichText::new("Chumpy").size(13.5).strong().color(p.primary));
@@ -868,6 +960,59 @@ impl ChampyApp {
                     app.backend.send(BackendCmd::ToggleConnect);
                 }
 
+                if st.kill_switch_active && !up {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(p.ping_bad.linear_multiply(0.18))
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::NONE)
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if ru {
+                                    "Kill Switch активен — прямой трафик заблокирован"
+                                } else {
+                                    "Kill Switch active — direct traffic is blocked"
+                                })
+                                .size(12.0)
+                                .strong()
+                                .color(p.ping_bad),
+                            );
+                        });
+                }
+
+                // Quick action chips for selected node (Speedtest + QR code)
+                if let Some(prof) = selected_profile {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        let testing = st.speedtest_profile_id.as_deref() == Some(prof.id.as_str());
+                        let sp_lbl = if testing {
+                            if ru { "■ Стоп тест" } else { "■ Cancel test" }.to_string()
+                        } else if let Some(mbps) = st.speedtest_results_mbps.get(&prof.id) {
+                            format!("{mbps:.1} Mbps")
+                        } else if ru {
+                            "Тест скорости".to_string()
+                        } else {
+                            "Speedtest".to_string()
+                        };
+                        if tonal_chip_selectable(ui, p, testing, &sp_lbl).clicked() {
+                            if testing {
+                                app.backend.send(BackendCmd::CancelSpeedtest);
+                            } else {
+                                app.backend.send(BackendCmd::StartSpeedtest(prof.id.clone()));
+                            }
+                        }
+                        if prof.profile_type != ProfileType::Balancer {
+                            if let Some(link) = profile_to_share_link(prof) {
+                                if tonal_chip_selectable(ui, p, false, if ru { "QR-код" } else { "QR code" }).clicked() {
+                                    app.qr_modal.show(display_profile_remark(&prof.remarks, st.settings.connection.unmerge_configs), link);
+                                }
+                            }
+                        }
+                    });
+                }
+
                 if !st.xray_present || (st.settings.connection.tunnel_mode == TunnelMode::Tun && !st.wintun_present) {
                     ui.add_space(8.0);
                     ui.label(
@@ -883,258 +1028,300 @@ impl ChampyApp {
             };
 
             let bento = st.settings.ui.home_bento.clone();
+            let bento_order = normalize_bento_order(&st.settings.ui.bento_order);
             let draw_side_col = |app: &mut ChampyApp, ui: &mut egui::Ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
-                draw_frosted_panel(ui, card_fill, 26, 20, frosted, |ui| {
-                    ui.set_width(ui.available_width());
-                    if wide && !bento.show_sparkline && !bento.show_quick_toggles && !bento.show_exit_ip {
-                        ui.set_min_height(128.0);
-                    }
-                    if let Some(sub) = selected_sub {
-                        let info = format_subscription_info(
-                            sub.upload_bytes,
-                            sub.download_bytes,
-                            sub.total_bytes,
-                            sub.expire_epoch_seconds,
-                            now_epoch_seconds(),
-                            st.settings.ui.language,
-                        );
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&sub.name).size(16.0).strong().color(p.on_surface));
-                                if let Some(upd) = format_updated_hm(sub.last_updated_at, ru) {
-                                    ui.label(RichText::new(upd).size(11.5).color(p.on_surface_subtle));
+                for block in &bento_order {
+                    match block {
+                        BentoBlock::Subscription => {
+                            draw_frosted_panel(ui, card_fill, 26, 20, frosted, |ui| {
+                                ui.set_width(ui.available_width());
+                                if wide && !bento.show_sparkline && !bento.show_quick_toggles && !bento.show_exit_ip && !bento.show_session {
+                                    ui.set_min_height(128.0);
+                                }
+                                if let Some(sub) = selected_sub {
+                                    let info = format_subscription_info(
+                                        sub.upload_bytes,
+                                        sub.download_bytes,
+                                        sub.total_bytes,
+                                        sub.expire_epoch_seconds,
+                                        now_epoch_seconds(),
+                                        st.settings.ui.language,
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&sub.name).size(16.0).strong().color(p.on_surface));
+                                            if let Some(upd) = format_updated_hm(sub.last_updated_at, ru) {
+                                                ui.label(RichText::new(upd).size(11.5).color(p.on_surface_subtle));
+                                            }
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if let Some(days) = &info.days_label {
+                                                ui.label(
+                                                    RichText::new(days)
+                                                        .size(22.0)
+                                                        .strong()
+                                                        .color(if info.is_expired { p.ping_bad } else { p.primary }),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(10.0);
+                                    if let Some(traffic) = &info.traffic_label {
+                                        ui.label(RichText::new(traffic).size(13.0).color(p.on_surface_muted));
+                                    } else if sub.total_bytes <= 0 && !info.is_expired {
+                                        ui.label(
+                                            RichText::new(if ru { "Безлимитный трафик" } else { "Unlimited traffic" })
+                                                .size(13.0)
+                                                .color(p.on_surface_muted),
+                                        );
+                                    }
+                                    if let Some(progress) = info.progress {
+                                        let bar_col = if info.is_expired || progress < 0.25 {
+                                            p.ping_bad
+                                        } else if progress < 0.45 {
+                                            p.ping_mid
+                                        } else {
+                                            p.primary
+                                        };
+                                        ui.add_space(10.0);
+                                        draw_progress_bar(ui, progress, bar_col, p.surface_highest);
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(if ru { "Подписка" } else { "Subscription" })
+                                            .size(16.0)
+                                            .strong()
+                                            .color(p.on_surface),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(if ru { "Нет активной подписки" } else { "No active subscription" })
+                                            .size(13.0)
+                                            .color(p.on_surface_muted),
+                                    );
+                                    ui.add_space(10.0);
+                                    if tonal_chip_selectable(
+                                        ui,
+                                        p,
+                                        true,
+                                        if ru { "+ Импорт подписки" } else { "+ Import subscription" },
+                                    )
+                                    .clicked()
+                                    {
+                                        app.show_import_modal = true;
+                                    }
                                 }
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some(days) = &info.days_label {
-                                    ui.label(
-                                        RichText::new(days)
-                                            .size(22.0)
-                                            .strong()
-                                            .color(if info.is_expired { p.ping_bad } else { p.primary }),
+                        }
+                        BentoBlock::Sparkline if bento.show_sparkline => {
+                            draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
+                                ui.set_width(ui.available_width());
+                                let now = now_millis();
+                                let start = now - 60_000;
+                                let samples: Vec<_> = st.traffic_history.iter().filter(|s| s.ts_ms >= start).collect();
+                                let peak = samples.iter().map(|s| s.down_bps.max(s.up_bps)).max().unwrap_or(0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(if ru { "Скорость · 60 с" } else { "Speed · 60s" }).size(12.0).strong().color(p.on_surface));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("↓ {} · ↑ {}", format_rate_bps(if up { st.telemetry.down_bps } else { 0 }), format_rate_bps(if up { st.telemetry.up_bps } else { 0 })))
+                                                .size(11.0)
+                                                .color(p.on_surface_muted),
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, CornerRadius::same(10), p.surface_low.linear_multiply(0.55));
+                                if samples.len() >= 2 {
+                                    let y_max = (peak.max(1024) as f32) * 1.15;
+                                    let mut d_pts = Vec::with_capacity(samples.len());
+                                    let mut u_pts = Vec::with_capacity(samples.len());
+                                    for s in &samples {
+                                        let tx = ((s.ts_ms - start) as f32 / 60_000.0).clamp(0.0, 1.0);
+                                        let x = rect.left() + 4.0 + tx * (rect.width() - 8.0);
+                                        let yd = rect.bottom() - 4.0 - (s.down_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 8.0);
+                                        let yu = rect.bottom() - 4.0 - (s.up_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 8.0);
+                                        d_pts.push(pos2(x, yd));
+                                        u_pts.push(pos2(x, yu));
+                                    }
+                                    painter.add(Shape::line(d_pts, Stroke::new(2.0, p.primary)));
+                                    painter.add(Shape::line(u_pts, Stroke::new(1.6, p.tx_warm)));
+                                } else {
+                                    painter.text(
+                                        rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        if up { if ru { "Сбор данных…" } else { "Sampling…" } } else if ru { "Нет трафика" } else { "Idle" },
+                                        FontId::proportional(11.0),
+                                        p.on_surface_subtle,
                                     );
                                 }
                             });
-                        });
-                        ui.add_space(10.0);
-                        if let Some(traffic) = &info.traffic_label {
-                            ui.label(RichText::new(traffic).size(13.0).color(p.on_surface_muted));
-                        } else if sub.total_bytes <= 0 && !info.is_expired {
-                            ui.label(
-                                RichText::new(if ru { "Безлимитный трафик" } else { "Unlimited traffic" })
-                                    .size(13.0)
-                                    .color(p.on_surface_muted),
-                            );
                         }
-                        if let Some(progress) = info.progress {
-                            let bar_col = if info.is_expired || progress < 0.25 {
-                                p.ping_bad
-                            } else if progress < 0.45 {
-                                p.ping_mid
-                            } else {
-                                p.primary
-                            };
-                            ui.add_space(10.0);
-                            draw_progress_bar(ui, progress, bar_col, p.surface_highest);
+                        BentoBlock::QuickToggles if bento.show_quick_toggles => {
+                            draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    let bypass_ru = st.settings.connection.routing_mode == RoutingMode::BypassRu;
+                                    if tonal_chip_selectable(ui, p, bypass_ru, if ru { "Обход РФ" } else { "Bypass RU" }).clicked() {
+                                        let mut s = st.settings.clone();
+                                        s.connection.routing_mode = if bypass_ru { RoutingMode::Disabled } else { RoutingMode::BypassRu };
+                                        app.backend.send(BackendCmd::SaveSettings(s));
+                                    }
+                                    if tonal_chip_selectable(ui, p, st.settings.connection.bypass_lan, "LAN").clicked() {
+                                        let mut s = st.settings.clone();
+                                        s.connection.bypass_lan = !s.connection.bypass_lan;
+                                        app.backend.send(BackendCmd::SaveSettings(s));
+                                    }
+                                    if tonal_chip_selectable(ui, p, st.settings.connection.kill_switch_enabled, "Kill Switch").clicked() {
+                                        app.backend.send(BackendCmd::SetKillSwitch(!st.settings.connection.kill_switch_enabled));
+                                    }
+                                    let sp_on = st.settings.connection.spoof.mode != SpoofMode::Off;
+                                    let sp_lbl = match st.settings.connection.spoof.mode {
+                                        SpoofMode::Happ => "Happ",
+                                        SpoofMode::Incy => "INCY",
+                                        SpoofMode::Off => if ru { "Спуф: выкл" } else { "Spoof: off" },
+                                    };
+                                    if tonal_chip_selectable(ui, p, sp_on, sp_lbl).clicked() {
+                                        let mut s = st.settings.clone();
+                                        let next = match s.connection.spoof.mode {
+                                            SpoofMode::Happ => SpoofMode::Incy,
+                                            SpoofMode::Incy => SpoofMode::Off,
+                                            SpoofMode::Off => SpoofMode::Happ,
+                                        };
+                                        s.connection.spoof.mode = next;
+                                        s.connection.spoof_mode = next;
+                                        app.backend.send(BackendCmd::SaveSettings(s));
+                                    }
+                                });
+                                if up && st.active_tunnel_settings_dirty {
+                                    ui.add_space(6.0);
+                                    if tonal_chip_selectable(
+                                        ui,
+                                        p,
+                                        true,
+                                        if ru { "↻ Применить (переподключить)" } else { "↻ Apply (reconnect)" },
+                                    )
+                                    .clicked()
+                                    {
+                                        app.backend.send(BackendCmd::Disconnect);
+                                        app.backend.send(BackendCmd::Connect);
+                                    }
+                                }
+                            });
                         }
-                    } else {
-                        ui.label(
-                            RichText::new(if ru { "Подписка" } else { "Subscription" })
-                                .size(16.0)
-                                .strong()
-                                .color(p.on_surface),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(if ru { "Нет активной подписки" } else { "No active subscription" })
-                                .size(13.0)
-                                .color(p.on_surface_muted),
-                        );
-                        ui.add_space(10.0);
-                        if tonal_chip_selectable(
-                            ui,
-                            p,
-                            true,
-                            if ru { "+ Импорт подписки" } else { "+ Import subscription" },
-                        )
-                        .clicked()
-                        {
-                            app.show_import_modal = true;
+                        BentoBlock::ExitIp if bento.show_exit_ip => {
+                            draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(if ru { "Выходной IP" } else { "Exit IP" }).size(12.0).strong().color(p.on_surface));
+                                        if !up {
+                                            ui.label(RichText::new(if ru { "Только при активном VPN" } else { "Connect VPN first" }).size(11.5).color(p.on_surface_subtle));
+                                        } else if st.exit_ip_loading {
+                                            ui.label(RichText::new(if ru { "Проверка через SOCKS5h…" } else { "Checking via SOCKS5h…" }).size(11.5).color(p.on_surface_muted));
+                                        } else if let Some(info) = &st.exit_ip {
+                                            let shown_ip = if bento.mask_exit_ip { "•••.•••.•••.•••".to_string() } else { info.ip.clone() };
+                                            ui.label(RichText::new(shown_ip).size(13.5).strong().color(p.on_surface));
+                                            let loc = [info.city.as_deref(), info.country.as_deref()]
+                                                .into_iter()
+                                                .flatten()
+                                                .filter(|s| !s.is_empty())
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            if !loc.is_empty() {
+                                                ui.label(RichText::new(loc).size(11.0).color(p.on_surface_muted));
+                                            }
+                                        } else if let Some(err) = &st.exit_ip_error {
+                                            ui.label(RichText::new(err).size(11.0).color(p.ping_bad));
+                                        } else {
+                                            ui.label(RichText::new(if ru { "Нажмите обновить" } else { "Click refresh" }).size(11.5).color(p.on_surface_muted));
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if icon_square_btn(
+                                            ui,
+                                            Icon::Refresh,
+                                            p.surface_high,
+                                            p.surface_highest,
+                                            if up { p.primary } else { p.on_surface_subtle },
+                                            30.0,
+                                            if ru { "Обновить Exit IP" } else { "Refresh Exit IP" },
+                                        )
+                                        .clicked()
+                                            && up
+                                            && !st.exit_ip_loading
+                                        {
+                                            app.backend.send(BackendCmd::FetchExitIp);
+                                        }
+                                        if icon_square_btn(
+                                            ui,
+                                            if bento.mask_exit_ip { Icon::EyeOff } else { Icon::Eye },
+                                            p.surface_high,
+                                            p.surface_highest,
+                                            p.on_surface_muted,
+                                            30.0,
+                                            if bento.mask_exit_ip {
+                                                if ru { "Показать IP" } else { "Show IP" }
+                                            } else if ru {
+                                                "Скрыть IP"
+                                            } else {
+                                                "Mask IP"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            let mut s = st.settings.clone();
+                                            s.ui.home_bento.mask_exit_ip = !s.ui.home_bento.mask_exit_ip;
+                                            app.backend.send(BackendCmd::SaveSettings(s));
+                                        }
+                                    });
+                                });
+                            });
                         }
-                    }
-                });
-
-                // Bento block: 60s Live Sparkline (from SharedState.traffic_history — zero extra polling!)
-                if bento.show_sparkline {
-                    draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
-                        ui.set_width(ui.available_width());
-                        let now = now_millis();
-                        let start = now - 60_000;
-                        let samples: Vec<_> = st.traffic_history.iter().filter(|s| s.ts_ms >= start).collect();
-                        let peak = samples.iter().map(|s| s.down_bps.max(s.up_bps)).max().unwrap_or(0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(if ru { "Скорость · 60 с" } else { "Speed · 60s" }).size(12.0).strong().color(p.on_surface));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        BentoBlock::Session if bento.show_session => {
+                            draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
+                                ui.set_width(ui.available_width());
+                                let elapsed_s = if up {
+                                    st.connected_at_ms
+                                        .map(|t0| ((now_millis() - t0).max(0) / 1000) as u64)
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let hrs = elapsed_s / 3600;
+                                let mins = (elapsed_s % 3600) / 60;
+                                let secs = elapsed_s % 60;
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(if ru { "Текущая сессия" } else { "Current session" }).size(12.0).strong().color(p.on_surface));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{hrs:02}:{mins:02}:{secs:02}"))
+                                                .monospace()
+                                                .size(12.5)
+                                                .strong()
+                                                .color(if up { p.primary } else { p.on_surface_subtle }),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(format!("↓ {} · ↑ {}", format_rate_bps(if up { st.telemetry.down_bps } else { 0 }), format_rate_bps(if up { st.telemetry.up_bps } else { 0 })))
-                                        .size(11.0)
-                                        .color(p.on_surface_muted),
+                                    RichText::new(format!(
+                                        "↓ {}   ·   ↑ {}",
+                                        format_bytes_binary(st.session_rx_bytes.min(i64::MAX as u64) as i64),
+                                        format_bytes_binary(st.session_tx_bytes.min(i64::MAX as u64) as i64)
+                                    ))
+                                    .size(11.5)
+                                    .color(p.on_surface_muted),
                                 );
                             });
-                        });
-                        ui.add_space(6.0);
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
-                        let painter = ui.painter();
-                        painter.rect_filled(rect, CornerRadius::same(10), p.surface_low.linear_multiply(0.55));
-                        if samples.len() >= 2 {
-                            let y_max = (peak.max(1024) as f32) * 1.15;
-                            let mut d_pts = Vec::with_capacity(samples.len());
-                            let mut u_pts = Vec::with_capacity(samples.len());
-                            for s in &samples {
-                                let tx = ((s.ts_ms - start) as f32 / 60_000.0).clamp(0.0, 1.0);
-                                let x = rect.left() + 4.0 + tx * (rect.width() - 8.0);
-                                let yd = rect.bottom() - 4.0 - (s.down_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 8.0);
-                                let yu = rect.bottom() - 4.0 - (s.up_bps as f32 / y_max).clamp(0.0, 1.0) * (rect.height() - 8.0);
-                                d_pts.push(pos2(x, yd));
-                                u_pts.push(pos2(x, yu));
-                            }
-                            painter.add(Shape::line(d_pts, Stroke::new(2.0, p.primary)));
-                            painter.add(Shape::line(u_pts, Stroke::new(1.6, p.tx_warm)));
-                        } else {
-                            painter.text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                if up { if ru { "Сбор данных…" } else { "Sampling…" } } else if ru { "Нет трафика" } else { "Idle" },
-                                FontId::proportional(11.0),
-                                p.on_surface_subtle,
-                            );
                         }
-                    });
-                }
-
-                // Bento block: Quick toggles (Обход РФ / LAN / Спуффер)
-                if bento.show_quick_toggles {
-                    draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            let bypass_ru = st.settings.connection.routing_mode == RoutingMode::BypassRu;
-                            if tonal_chip_selectable(ui, p, bypass_ru, if ru { "Обход РФ" } else { "Bypass RU" }).clicked() {
-                                let mut s = st.settings.clone();
-                                s.connection.routing_mode = if bypass_ru { RoutingMode::Disabled } else { RoutingMode::BypassRu };
-                                app.backend.send(BackendCmd::SaveSettings(s));
-                            }
-                            if tonal_chip_selectable(ui, p, st.settings.connection.bypass_lan, "LAN").clicked() {
-                                let mut s = st.settings.clone();
-                                s.connection.bypass_lan = !s.connection.bypass_lan;
-                                app.backend.send(BackendCmd::SaveSettings(s));
-                            }
-                            let sp_on = st.settings.connection.spoof.mode != SpoofMode::Off;
-                            let sp_lbl = match st.settings.connection.spoof.mode {
-                                SpoofMode::Happ => "Happ",
-                                SpoofMode::Incy => "INCY",
-                                SpoofMode::Off => if ru { "Спуф: выкл" } else { "Spoof: off" },
-                            };
-                            if tonal_chip_selectable(ui, p, sp_on, sp_lbl).clicked() {
-                                let mut s = st.settings.clone();
-                                let next = match s.connection.spoof.mode {
-                                    SpoofMode::Happ => SpoofMode::Incy,
-                                    SpoofMode::Incy => SpoofMode::Off,
-                                    SpoofMode::Off => SpoofMode::Happ,
-                                };
-                                s.connection.spoof.mode = next;
-                                s.connection.spoof_mode = next;
-                                app.backend.send(BackendCmd::SaveSettings(s));
-                            }
-                        });
-                        if up && st.active_tunnel_settings_dirty {
-                            ui.add_space(6.0);
-                            if tonal_chip_selectable(
-                                ui,
-                                p,
-                                true,
-                                if ru { "↻ Применить (переподключить)" } else { "↻ Apply (reconnect)" },
-                            )
-                            .clicked()
-                            {
-                                app.backend.send(BackendCmd::Disconnect);
-                                app.backend.send(BackendCmd::Connect);
-                            }
-                        }
-                    });
-                }
-
-                // Bento block: Opt-in Exit IP strictly over active loopback SOCKS5h proxy
-                if bento.show_exit_ip {
-                    draw_frosted_panel(ui, card_fill, 22, 14, frosted, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(if ru { "Выходной IP" } else { "Exit IP" }).size(12.0).strong().color(p.on_surface));
-                                if !up {
-                                    ui.label(RichText::new(if ru { "Только при активном VPN" } else { "Connect VPN first" }).size(11.5).color(p.on_surface_subtle));
-                                } else if st.exit_ip_loading {
-                                    ui.label(RichText::new(if ru { "Проверка через SOCKS5h…" } else { "Checking via SOCKS5h…" }).size(11.5).color(p.on_surface_muted));
-                                } else if let Some(info) = &st.exit_ip {
-                                    let shown_ip = if bento.mask_exit_ip { "•••.•••.•••.•••".to_string() } else { info.ip.clone() };
-                                    ui.label(RichText::new(shown_ip).size(13.5).strong().color(p.on_surface));
-                                    let loc = [info.city.as_deref(), info.country.as_deref()]
-                                        .into_iter()
-                                        .flatten()
-                                        .filter(|s| !s.is_empty())
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    if !loc.is_empty() {
-                                        ui.label(RichText::new(loc).size(11.0).color(p.on_surface_muted));
-                                    }
-                                } else if let Some(err) = &st.exit_ip_error {
-                                    ui.label(RichText::new(err).size(11.0).color(p.ping_bad));
-                                } else {
-                                    ui.label(RichText::new(if ru { "Нажмите обновить" } else { "Click refresh" }).size(11.5).color(p.on_surface_muted));
-                                }
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if icon_square_btn(
-                                    ui,
-                                    Icon::Refresh,
-                                    p.surface_high,
-                                    p.surface_highest,
-                                    if up { p.primary } else { p.on_surface_subtle },
-                                    30.0,
-                                    if ru { "Обновить Exit IP" } else { "Refresh Exit IP" },
-                                )
-                                .clicked()
-                                    && up
-                                    && !st.exit_ip_loading
-                                {
-                                    app.backend.send(BackendCmd::FetchExitIp);
-                                }
-                                if icon_square_btn(
-                                    ui,
-                                    if bento.mask_exit_ip { Icon::EyeOff } else { Icon::Eye },
-                                    p.surface_high,
-                                    p.surface_highest,
-                                    p.on_surface_muted,
-                                    30.0,
-                                    if bento.mask_exit_ip {
-                                        if ru { "Показать IP" } else { "Show IP" }
-                                    } else if ru {
-                                        "Скрыть IP"
-                                    } else {
-                                        "Mask IP"
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    let mut s = st.settings.clone();
-                                    s.ui.home_bento.mask_exit_ip = !s.ui.home_bento.mask_exit_ip;
-                                    app.backend.send(BackendCmd::SaveSettings(s));
-                                }
-                            });
-                        });
-                    });
+                        _ => {}
+                    }
                 }
             };
 
@@ -1554,6 +1741,7 @@ impl ChampyApp {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             let scroll_out = egui::ScrollArea::vertical()
+                .id_salt("servers_scroll")
                 .auto_shrink([false, false])
                 .show_rows(ui, row_height, count, |ui, range| {
                     for idx in range {
@@ -1684,6 +1872,50 @@ impl ChampyApp {
                                         if icon_square_btn(ui, Icon::Bolt, Color32::TRANSPARENT, p.surface_highest, p.primary, 26.0, "Ping").clicked() {
                                             self.backend.send(BackendCmd::PingSingle(prof.id.clone()));
                                         }
+                                        let testing = st.speedtest_profile_id.as_deref() == Some(prof.id.as_str());
+                                        if icon_square_btn(
+                                            ui,
+                                            Icon::Speed,
+                                            Color32::TRANSPARENT,
+                                            p.surface_highest,
+                                            if testing { p.ping_mid } else { p.on_surface_muted },
+                                            26.0,
+                                            if testing {
+                                                if ru { "Отменить тест скорости" } else { "Cancel speedtest" }
+                                            } else if ru {
+                                                "Тест скорости"
+                                            } else {
+                                                "Speedtest"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            if testing {
+                                                self.backend.send(BackendCmd::CancelSpeedtest);
+                                            } else {
+                                                self.backend.send(BackendCmd::StartSpeedtest(prof.id.clone()));
+                                            }
+                                        }
+                                        if prof.profile_type != ProfileType::Balancer {
+                                            if let Some(link) = profile_to_share_link(prof) {
+                                                if icon_square_btn(
+                                                    ui,
+                                                    Icon::QrCode,
+                                                    Color32::TRANSPARENT,
+                                                    p.surface_highest,
+                                                    p.on_surface_muted,
+                                                    26.0,
+                                                    if ru { "QR-код и ссылка" } else { "QR code & link" },
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.qr_modal.show(display_profile_remark(&prof.remarks, unmerged), link);
+                                                }
+                                            }
+                                        }
+                                        if let Some(mbps) = st.speedtest_results_mbps.get(&prof.id) {
+                                            ui.label(RichText::new(format!("{mbps:.1} Mbps")).size(11.0).color(p.primary));
+                                        }
                                         let p_val = if st.pinging_ids.contains(&prof.id) {
                                             Some(PING_MEASURING)
                                         } else {
@@ -1723,7 +1955,7 @@ impl ChampyApp {
         let mut s = st.settings.clone();
         let mut changed = false;
 
-        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = egui::ScrollArea::vertical().id_salt("routing_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(6.0);
             draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
                 ui.set_width(ui.available_width());
@@ -1735,13 +1967,19 @@ impl ChampyApp {
                         let lbl = if ru { mode.label_ru() } else { mode.label_en() };
                         let sel = s.connection.routing_mode == *mode;
                         let flag_tex = mode.region().and_then(|cc| self.flag_cache.get_or_load(ctx, cc));
-                        let has_flag = flag_tex.is_some();
+                        let lead_icon = match mode {
+                            RoutingMode::Disabled => Some(Icon::Globe),
+                            RoutingMode::Global => Some(Icon::Route),
+                            _ => None,
+                        };
+                        let has_lead = mode.region().is_some() || lead_icon.is_some();
+                        let fg = if sel { p.on_primary } else { p.on_surface_muted };
                         let galley = ui.painter().layout_no_wrap(
                             lbl.to_string(),
                             FontId::proportional(12.0),
-                            if sel { p.on_primary } else { p.on_surface_muted },
+                            fg,
                         );
-                        let chip_w = 20.0 + galley.size().x + if has_flag { 21.0 } else { 0.0 };
+                        let chip_w = 20.0 + galley.size().x + if has_lead { 21.0 } else { 0.0 };
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 30.0), Sense::click());
                         let bg = if sel {
                             if resp.hovered() { p.primary_hover } else { p.primary }
@@ -1761,11 +1999,19 @@ impl ChampyApp {
                                 Color32::WHITE,
                             );
                             tx += 21.0;
+                        } else if let Some(cc) = mode.region() {
+                            let fr = Rect::from_center_size(pos2(tx + 7.5, rect.center().y), vec2(15.0, 11.0));
+                            flags::draw_flag_in_rect(ui.painter(), fr, Some(cc), p.surface_highest, fg);
+                            tx += 21.0;
+                        } else if let Some(icon) = lead_icon {
+                            let ir = Rect::from_center_size(pos2(tx + 7.0, rect.center().y), Vec2::splat(13.5));
+                            icons::paint(ui.painter(), ir, icon, fg);
+                            tx += 21.0;
                         }
                         ui.painter().galley(
                             pos2(tx, rect.center().y - galley.size().y * 0.5),
                             galley,
-                            if sel { p.on_primary } else { p.on_surface_muted },
+                            fg,
                         );
                         if resp.clicked() {
                             s.connection.routing_mode = *mode;
@@ -1783,6 +2029,50 @@ impl ChampyApp {
             draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(if ru { "Native TUN и защита от утечек DNS (WFP)" } else { "Native TUN & DNS leak protection (WFP)" }).size(15.0).strong());
+                ui.add_space(8.0);
+                toggle_row_inline(ui, p, if ru { "Kill Switch (WFP — блокировать прямой трафик)" } else { "Kill Switch (WFP — block direct traffic)" }, &mut s.connection.kill_switch_enabled, Icon::Ban, &mut changed);
+                if st.kill_switch_active {
+                    ui.label(RichText::new(if ru { "● WFP Kill Switch активен" } else { "● WFP Kill Switch active" }).size(11.5).color(p.ping_good));
+                }
+                ui.add_space(4.0);
+                toggle_row_inline(ui, p, if ru { "FakeDNS (198.18.0.0/15)" } else { "FakeDNS (198.18.0.0/15)" }, &mut s.connection.enable_fakedns, Icon::Globe, &mut changed);
+                ui.add_space(6.0);
+                if !self.dns_synced {
+                    self.dns_custom_buf = s.connection.tun_dns.join(", ");
+                    self.dns_synced = true;
+                }
+                let active_dns_preset = DnsPreset::detect(&s.connection.tun_dns);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.label(RichText::new("DNS:").color(p.on_surface_muted));
+                    for preset in DnsPreset::ALL {
+                        if tonal_chip_selectable(ui, p, active_dns_preset == *preset, preset.label(ru)).clicked() {
+                            if *preset != DnsPreset::Custom {
+                                s.connection.tun_dns = preset.servers().iter().map(|x| x.to_string()).collect();
+                                self.dns_custom_buf = s.connection.tun_dns.join(", ");
+                                changed = true;
+                            } else {
+                                s.connection.tun_dns = vec![];
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if m3_input_pill(ui, p, &mut self.dns_custom_buf, "1.1.1.1, https://dns.quad9.net/dns-query", 320.0).changed() {
+                        let parsed: Vec<String> = self
+                            .dns_custom_buf
+                            .split([',', ';', ' '])
+                            .map(str::trim)
+                            .filter(|x| validate_dns_server(x))
+                            .map(str::to_string)
+                            .collect();
+                        if !parsed.is_empty() {
+                            s.connection.tun_dns = parsed;
+                            changed = true;
+                        }
+                    }
+                });
                 ui.add_space(8.0);
                 toggle_row_inline(ui, p, if ru { "Маршрутизировать IPv6 (::/0)" } else { "Route IPv6 (::/0)" }, &mut s.connection.tun_ipv6, Icon::Globe, &mut changed);
                 if st.ipv6_disabled_in_registry {
@@ -1811,6 +2101,63 @@ impl ChampyApp {
                         }
                     }
                 });
+                ui.add_space(4.0);
+            });
+
+            ui.add_space(14.0);
+            draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(if ru { "Гео-базы (geoip.dat / geosite.dat)" } else { "Geodata (geoip.dat / geosite.dat)" }).size(15.0).strong());
+                ui.add_space(4.0);
+                let geo_total = (st.geo_sizes.0 + st.geo_sizes.1) as i64;
+                let updated_txt = if s.connection.geo_last_updated_ms > 0 {
+                    format_updated_hm(s.connection.geo_last_updated_ms, ru).unwrap_or_default()
+                } else if ru {
+                    "Не обновлялись из приложения".to_string()
+                } else {
+                    "Bundled version".to_string()
+                };
+                ui.label(
+                    RichText::new(format!("{} · {updated_txt}", format_bytes_binary(geo_total)))
+                        .size(11.5)
+                        .color(p.on_surface_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for preset in GeoDatabasePreset::ALL {
+                        if tonal_chip_selectable(ui, p, s.connection.geo_preset == *preset, preset.label(ru)).clicked() {
+                            s.connection.geo_preset = *preset;
+                            changed = true;
+                        }
+                    }
+                    if tonal_chip_selectable(
+                        ui,
+                        p,
+                        st.geo_updating,
+                        if st.geo_updating {
+                            if ru { "Обновление…" } else { "Updating…" }
+                        } else if ru {
+                            "Обновить сейчас"
+                        } else {
+                            "Update now"
+                        },
+                    )
+                    .clicked()
+                        && !st.geo_updating
+                    {
+                        self.backend.send(BackendCmd::UpdateGeodata(s.connection.geo_preset));
+                    }
+                });
+                ui.add_space(6.0);
+                toggle_row_inline(
+                    ui,
+                    p,
+                    if ru { "Автообновление раз в 7 дней" } else { "Auto-update every 7 days" },
+                    &mut s.connection.geo_auto_update,
+                    Icon::Refresh,
+                    &mut changed,
+                );
             });
 
             ui.add_space(14.0);
@@ -1848,6 +2195,11 @@ impl ChampyApp {
                             s.connection.process_list.push(path.to_string_lossy().into_owned());
                             changed = true;
                         }
+                    }
+                    if ui.button(if ru { "Выбрать из запущенных…" } else { "Pick running…" }).clicked() {
+                        self.process_picker.entries = list_running_processes();
+                        self.process_picker.search.clear();
+                        self.process_picker.open = true;
                     }
                 });
                 let mut remove_idx = None;
@@ -2012,7 +2364,7 @@ impl ChampyApp {
         fade_bg: &FadeBackdrop,
         extra_bottom_pad: f32,
     ) {
-        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = egui::ScrollArea::vertical().id_salt("settings_appearance_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(12.0);
             ui.spacing_mut().item_spacing.y = 3.0;
 
@@ -2487,6 +2839,46 @@ impl ChampyApp {
                 &mut s.ui.home_bento.show_exit_ip,
                 changed,
             );
+            seg_toggle_row(
+                ui,
+                card_fill,
+                false,
+                false,
+                frosted,
+                p,
+                if ru { "Счётчик текущей сессии" } else { "Current session card" },
+                if ru { "Аптайм HH:MM:SS и трафик ↓/↑ за подключение" } else { "Uptime HH:MM:SS and session ↓/↑ bytes" },
+                Icon::Clock,
+                &mut s.ui.home_bento.show_session,
+                changed,
+            );
+            seg_panel(ui, card_fill, false, false, frosted, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(if ru { "Порядок блоков правой колонки (Bento)" } else { "Home Bento block order" }).size(13.5).strong());
+                ui.add_space(6.0);
+                let mut order = normalize_bento_order(&s.ui.bento_order);
+                let mut reordered = false;
+                for i in 0..order.len() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(order[i].label(ru)).size(12.5).color(p.on_surface));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.add_enabled(i + 1 < order.len(), egui::Button::new("↓").corner_radius(CornerRadius::same(8))).clicked() {
+                                order.swap(i, i + 1);
+                                reordered = true;
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("↑").corner_radius(CornerRadius::same(8))).clicked() {
+                                order.swap(i, i - 1);
+                                reordered = true;
+                            }
+                        });
+                    });
+                }
+                if reordered {
+                    s.ui.bento_order = order;
+                    *changed = true;
+                }
+            });
             seg_panel(ui, card_fill, false, false, frosted, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2639,6 +3031,88 @@ impl ChampyApp {
                 false,
                 frosted,
                 p,
+                if ru { "Анимированная иконка трея" } else { "Animated tray icon" },
+                if ru { "2–4 FPS при подключении, мягкий пульс при активном VPN, 0% в простое" } else { "Pulses while connecting/active, 0% CPU when idle" },
+                Icon::Speed,
+                &mut s.ui.animated_tray_icon,
+                changed,
+            );
+            seg_panel(ui, card_fill, false, false, frosted, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(if ru { "Слайд-шоу обоев" } else { "Wallpaper slideshow" }).size(14.0).strong());
+                        let sub = s.ui.wallpaper_slideshow_dir.as_deref().unwrap_or(if ru { "Папка не выбрана" } else { "No folder selected" });
+                        ui.label(RichText::new(sub).size(11.0).color(p.on_surface_muted));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if s.ui.wallpaper_slideshow_dir.is_some()
+                            && icon_square_btn(ui, Icon::Trash, p.surface_high, p.surface_highest, p.ping_bad, 34.0, if ru { "Отключить слайд-шоу" } else { "Clear folder" }).clicked()
+                        {
+                            s.ui.wallpaper_slideshow_dir = None;
+                            *changed = true;
+                        }
+                        if ui.button(if ru { "Папка…" } else { "Folder…" }).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                s.ui.wallpaper_slideshow_dir = Some(dir.to_string_lossy().into_owned());
+                                *changed = true;
+                            }
+                        }
+                    });
+                });
+                if s.ui.wallpaper_slideshow_dir.is_some() {
+                    ui.add_space(6.0);
+                    let mut mins = s.ui.wallpaper_slideshow_minutes as f32;
+                    let r_txt = format!("{} {}", s.ui.wallpaper_slideshow_minutes, if ru { "мин" } else { "min" });
+                    if widgets::m3_slider(
+                        ui,
+                        p,
+                        "wp_slide_min",
+                        &mut mins,
+                        1.0..=60.0,
+                        if ru { "Интервал смены" } else { "Interval" }.to_string(),
+                        r_txt,
+                    )
+                    .changed()
+                    {
+                        s.ui.wallpaper_slideshow_minutes = mins.round().clamp(1.0, 60.0) as u32;
+                        *changed = true;
+                    }
+                }
+            });
+            seg_panel(ui, card_fill, false, false, frosted, |ui| {
+                ui.set_width(ui.available_width());
+                toggle_row_inline(
+                    ui,
+                    p,
+                    if ru { "Тема по расписанию" } else { "Scheduled theme" },
+                    &mut s.ui.theme_schedule_enabled,
+                    Icon::Sun,
+                    changed,
+                );
+                if s.ui.theme_schedule_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        ui.label(RichText::new(if ru { "Светлая с:" } else { "Light from:" }).size(12.0).color(p.on_surface_muted));
+                        if ui.add(egui::DragValue::new(&mut s.ui.theme_light_start_hour).range(0..=23).suffix(":00")).changed() {
+                            *changed = true;
+                        }
+                        ui.label(RichText::new(if ru { "Тёмная с:" } else { "Dark from:" }).size(12.0).color(p.on_surface_muted));
+                        if ui.add(egui::DragValue::new(&mut s.ui.theme_dark_start_hour).range(0..=23).suffix(":00")).changed() {
+                            *changed = true;
+                        }
+                    });
+                }
+            });
+            seg_toggle_row(
+                ui,
+                card_fill,
+                false,
+                false,
+                frosted,
+                p,
                 if ru { "Компактный список серверов" } else { "Compact server list" },
                 if ru { "Карточки в одну строку: флаг, имя и пинг" } else { "One-line rows: flag, name, ping" },
                 Icon::ListCompact,
@@ -2716,7 +3190,7 @@ impl ChampyApp {
             self.ports_synced = true;
         }
 
-        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = egui::ScrollArea::vertical().id_salt("settings_connection_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(12.0);
             // Core toggles stack
             ui.vertical(|ui| {
@@ -2998,6 +3472,96 @@ impl ChampyApp {
                 });
             });
 
+            ui.add_space(14.0);
+
+            // Automation, Hotkeys, Notifications & Encrypted Backup
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                seg_toggle_row(
+                    ui,
+                    card_fill,
+                    true,
+                    false,
+                    frosted,
+                    p,
+                    if ru { "Автоподключение при запуске" } else { "Auto-connect on start" },
+                    if ru { "Поднимать выбранный сервер сразу после старта" } else { "Connect selected profile on launch" },
+                    Icon::Power,
+                    &mut s.connection.auto_connect_on_start,
+                    changed,
+                );
+                seg_toggle_row(
+                    ui,
+                    card_fill,
+                    false,
+                    false,
+                    frosted,
+                    p,
+                    if ru { "Восстанавливать после сна Windows" } else { "Reconnect after Windows sleep" },
+                    if ru { "Переподключает туннель через 2.5 с после пробуждения ПК" } else { "Reconnects 2.5s after resume if previously active" },
+                    Icon::Refresh,
+                    &mut s.connection.auto_reconnect_on_resume,
+                    changed,
+                );
+                seg_toggle_row(
+                    ui,
+                    card_fill,
+                    false,
+                    false,
+                    frosted,
+                    p,
+                    if ru { "Уведомления Windows" } else { "Windows notifications" },
+                    if ru { "Обрывы, переключение сети и напоминание об истечении подписки" } else { "Disconnects, auto-switch and expiry reminders" },
+                    Icon::Info,
+                    &mut s.connection.desktop_notifications,
+                    changed,
+                );
+                seg_panel(ui, card_fill, false, false, frosted, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(if ru { "Глобальные хоткеи (RegisterHotKey)" } else { "Global hotkeys" }).size(14.0).strong());
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(if ru { "Вкл/выкл VPN:" } else { "Toggle VPN:" }).size(12.0).color(p.on_surface_muted));
+                        if m3_input_pill(ui, p, &mut s.connection.hotkey_toggle_vpn, "Ctrl+Alt+V", 120.0).changed() {
+                            *changed = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(if ru { "Быстрейший:" } else { "Fastest:" }).size(12.0).color(p.on_surface_muted));
+                        if m3_input_pill(ui, p, &mut s.connection.hotkey_fastest_server, "Ctrl+Alt+S", 120.0).changed() {
+                            *changed = true;
+                        }
+                    });
+                    if let Some(err) = &self.hotkey_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(11.5).color(p.ping_bad));
+                    }
+                });
+                seg_panel(ui, card_fill, false, true, frosted, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(if ru { "Зашифрованный бэкап" } else { "Encrypted backup" }).size(14.0).strong());
+                            ui.label(RichText::new(if ru { "Настройки, подписки и правила под паролем (scrypt + XChaCha20)" } else { "Password-encrypted settings & subscriptions" }).size(11.5).color(p.on_surface_muted));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if tonal_chip_selectable(ui, p, false, if ru { "Импорт…" } else { "Import…" }).clicked() {
+                                self.backup_modal.is_import = true;
+                                self.backup_modal.password.clear();
+                                self.backup_modal.error = None;
+                                self.backup_modal.open = true;
+                            }
+                            if tonal_chip_selectable(ui, p, true, if ru { "Экспорт…" } else { "Export…" }).clicked() {
+                                self.backup_modal.is_import = false;
+                                self.backup_modal.password.clear();
+                                self.backup_modal.error = None;
+                                self.backup_modal.open = true;
+                            }
+                        });
+                    });
+                });
+            });
+
             ui.add_space(28.0 + extra_bottom_pad);
         });
         paint_scroll_edge_fade(ui.painter(), &scroll_out, fade_bg);
@@ -3018,7 +3582,7 @@ impl ChampyApp {
         fade_bg: &FadeBackdrop,
         extra_bottom_pad: f32,
     ) {
-        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let scroll_out = egui::ScrollArea::vertical().id_salt("settings_about_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(12.0);
             let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::hover());
             draw_chumpy_logo(ui.painter(), logo_r, p);
@@ -3074,6 +3638,63 @@ impl ChampyApp {
                     ui.label(RichText::new(if ru { "Дата сборки" } else { "Build date" }).size(14.0).strong());
                     ui.label(RichText::new(env!("CHAMPY_BUILD_DATE")).size(12.5).color(p.on_surface_muted));
                 });
+            });
+
+            ui.add_space(12.0);
+            draw_frosted_panel(ui, card_fill, 24, 18, frosted, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(if ru { "Обновления" } else { "Updates" }).size(14.0).strong());
+                        let mode_str = if crate::backend_ext::is_portable_mode() { "Portable ZIP" } else { "Setup EXE" };
+                        ui.label(
+                            RichText::new(format!(
+                                "v{} · {mode_str}",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.5)
+                            .color(p.on_surface_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if st.available_update.is_some()
+                            && tonal_chip_selectable(ui, p, true, if ru { "Установить…" } else { "Install…" }).clicked()
+                        {
+                            self.show_update_modal = true;
+                        }
+                        if tonal_chip_selectable(
+                            ui,
+                            p,
+                            st.update_checking,
+                            if st.update_checking {
+                                if ru { "Проверка…" } else { "Checking…" }
+                            } else if ru {
+                                "Проверить обновления"
+                            } else {
+                                "Check for updates"
+                            },
+                        )
+                        .clicked()
+                            && !st.update_checking
+                        {
+                            self.backend.send(BackendCmd::CheckAppUpdate);
+                        }
+                    });
+                });
+                if let Some(msg) = &st.update_status {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(msg).size(11.5).color(p.primary));
+                }
+                ui.add_space(6.0);
+                toggle_row_inline(
+                    ui,
+                    p,
+                    if ru { "Проверять при запуске (раз в сутки)" } else { "Check on start (daily)" },
+                    &mut s.connection.check_updates_on_start,
+                    Icon::Refresh,
+                    changed,
+                );
             });
 
             ui.add_space(12.0);
@@ -3526,7 +4147,7 @@ impl eframe::App for ChampyApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let snap = self.backend.shared.lock().unwrap().clone();
+        let mut snap = self.backend.shared.lock().unwrap().clone();
         let ru = snap.settings.ui.language == UiLanguage::Ru;
 
         if self.installed_font != snap.settings.ui.font_choice {
@@ -3544,21 +4165,146 @@ impl eframe::App for ChampyApp {
             main_visible: self.show_main_window,
         });
 
+        let mut resolved_ui = snap.settings.ui.clone();
+        if resolved_ui.theme_schedule_enabled {
+            let hr = Local::now().hour() as u8;
+            resolved_ui.theme_mode = if is_light_hour(hr, resolved_ui.theme_light_start_hour, resolved_ui.theme_dark_start_hour) {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+        }
         let palette = M3Palette::resolve(
-            &snap.settings.ui,
+            &resolved_ui,
             snap.windows_dark,
             snap.windows_accent,
             ctx.input(|i| i.time),
         );
         palette.apply_to_ctx(&ctx);
 
+        // Drain startup URI and Win32 subclass native events (Power Resume, Global Hotkeys, WM_COPYDATA URI)
+        let mut incoming_uris: Vec<String> = Vec::new();
+        if let Some(u) = self.pending_startup_uri.take() {
+            incoming_uris.push(u);
+        }
+        let native_events: Vec<NativeWindowEvent> = self
+            .hit_regions
+            .lock()
+            .map(|mut r| std::mem::take(&mut r.pending_events))
+            .unwrap_or_default();
+        for ev in native_events {
+            match ev {
+                NativeWindowEvent::SystemResume => {
+                    self.backend.send(BackendCmd::SystemResume);
+                }
+                NativeWindowEvent::Hotkey(id) => {
+                    if id == HOTKEY_ID_TOGGLE_VPN {
+                        self.backend.send(BackendCmd::ToggleConnect);
+                    } else if id == HOTKEY_ID_FASTEST_SERVER {
+                        self.backend.send(BackendCmd::SelectFastestServer);
+                    }
+                }
+                NativeWindowEvent::ImportUri(u) => {
+                    self.show_main_window = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    incoming_uris.push(u);
+                }
+            }
+        }
+        // Global Ctrl+V smart import outside TextEdit fields (always opens confirmation modal, never silent!)
+        if !ctx.egui_wants_keyboard_input() {
+            let pasted_event = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Paste(t) = e {
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(txt) = pasted_event {
+                if classify_import_uri(&txt).is_some() {
+                    incoming_uris.push(txt);
+                }
+            } else if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::V)) {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(txt) = cb.get_text() {
+                        if classify_import_uri(&txt).is_some() {
+                            incoming_uris.push(txt);
+                        }
+                    }
+                }
+            }
+        }
+        for raw_uri in incoming_uris {
+            match classify_import_uri(&raw_uri) {
+                Some(ImportKind::SubscriptionUrl(u)) => {
+                    self.import_url = u;
+                    self.import_tab_raw = false;
+                    self.show_import_modal = true;
+                }
+                Some(ImportKind::RawProfileLinks(r)) => {
+                    self.import_raw = r;
+                    self.import_tab_raw = true;
+                    self.show_import_modal = true;
+                }
+                Some(ImportKind::ThemePreset(t)) => {
+                    self.theme_import_buf = t;
+                    self.show_theme_import_modal = true;
+                }
+                None => {}
+            }
+        }
+
+        // Sync global Win32 hotkeys when changed
+        let hk_pair = (
+            snap.settings.connection.hotkey_toggle_vpn.clone(),
+            snap.settings.connection.hotkey_fastest_server.clone(),
+        );
+        if self.hwnd_raw != 0 && self.last_hotkeys.as_ref() != Some(&hk_pair) {
+            let mut errs = Vec::new();
+            if let Err(e) = register_global_hotkey(self.hwnd_raw, HOTKEY_ID_TOGGLE_VPN, &hk_pair.0) {
+                errs.push(e);
+            }
+            if let Err(e) = register_global_hotkey(self.hwnd_raw, HOTKEY_ID_FASTEST_SERVER, &hk_pair.1) {
+                errs.push(e);
+            }
+            self.hotkey_error = if errs.is_empty() { None } else { Some(errs.join(" · ")) };
+            self.last_hotkeys = Some(hk_pair);
+        }
+
+        // Rebuild dynamic tray menu when selection, routing, mode, or recent/pinned list changes
+        let tray_sig = format!(
+            "{:?}|{:?}|{:?}|{}|{:?}",
+            snap.settings.connection.selected_profile_id,
+            snap.settings.connection.routing_mode,
+            snap.settings.connection.tunnel_mode,
+            snap.profiles.len(),
+            snap.settings.connection.last_used_profile_ids
+        );
+        if tray_sig != self.last_tray_sig {
+            if let Some(tray) = self._tray_keepalive.as_mut() {
+                crate::rebuild_tray_menu(
+                    tray,
+                    &self.tray_actions,
+                    snap.settings.connection.selected_profile_id.as_deref(),
+                    &snap.profiles,
+                    &snap.settings.connection.last_used_profile_ids,
+                    snap.settings.connection.routing_mode,
+                    snap.settings.connection.tunnel_mode,
+                );
+            }
+            self.last_tray_sig = tray_sig;
+        }
+
         self.last_specular = snap.settings.ui.specular_highlight
             && snap.settings.ui.surface_material == SurfaceMaterial::LiquidGlass;
         set_specular_highlight(self.last_specular);
 
         // Sync native Windows 11 DWM Mica/Acrylic backdrop
-        let is_dark = !matches!(snap.settings.ui.theme_mode, ThemeMode::Light)
-            && !(snap.settings.ui.theme_mode == ThemeMode::System && !snap.windows_dark);
+        let is_dark = !matches!(resolved_ui.theme_mode, ThemeMode::Light)
+            && !(resolved_ui.theme_mode == ThemeMode::System && !snap.windows_dark);
         let backdrop_key = (snap.settings.ui.surface_material, is_dark);
         if self.last_applied_backdrop != Some(backdrop_key) && self.hwnd_raw != 0 {
             let nb = match snap.settings.ui.surface_material {
@@ -3570,12 +4316,26 @@ impl eframe::App for ChampyApp {
             self.last_applied_backdrop = Some(backdrop_key);
         }
 
-        // Sync unified app & tray icon (`Color` / `Mono` / `Accent` + green status dot)
+        // Sync unified app & tray icon (0% CPU in Down; 2-4 FPS only in Connecting; subtle pulse in Up)
         let is_up = snap.tunnel_state == TunnelState::Up;
+        let is_conn = snap.tunnel_state == TunnelState::Connecting;
+        let pulse_phase: u8 = if snap.settings.ui.animated_tray_icon && is_conn {
+            ((ctx.input(|i| i.time) * 3.0) as u64 % 2) as u8
+        } else if snap.settings.ui.animated_tray_icon && is_up {
+            ((ctx.input(|i| i.time) * 1.0) as u64 % 2) as u8
+        } else {
+            0
+        };
+        if snap.settings.ui.animated_tray_icon && is_conn {
+            ctx.request_repaint_after(std::time::Duration::from_millis(330));
+        } else if snap.settings.ui.animated_tray_icon && is_up {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        }
+        let show_dot = if is_conn { pulse_phase == 1 } else if is_up { true } else { false };
         let accent_rgb = [palette.primary.r(), palette.primary.g(), palette.primary.b()];
-        let icon_key = (snap.settings.ui.icon_style, is_up, accent_rgb);
+        let icon_key = (snap.settings.ui.icon_style, show_dot, accent_rgb, pulse_phase);
         if self.last_icon_state != Some(icon_key) {
-            let rgba = widgets::build_app_icon_rgba(snap.settings.ui.icon_style, is_up, accent_rgb, 32);
+            let rgba = widgets::build_app_icon_rgba(snap.settings.ui.icon_style, show_dot, accent_rgb, 32);
             if let Ok(ticon) = tray_icon::Icon::from_rgba(rgba.clone(), 32, 32) {
                 if let Some(tray) = self._tray_keepalive.as_mut() {
                     let _ = tray.set_icon(Some(ticon));
@@ -3600,9 +4360,14 @@ impl eframe::App for ChampyApp {
         let use_gpu_blur = !self.kawase.is_failed()
             && snap.settings.ui.surface_material == SurfaceMaterial::LiquidGlass;
         if !is_mica_like {
+            let slide_path = self.wallpaper.resolve_slideshow_path(
+                snap.settings.ui.wallpaper_slideshow_dir.as_deref(),
+                snap.settings.ui.wallpaper_slideshow_minutes,
+            );
+            let effective_wp = slide_path.as_deref().or(snap.settings.ui.wallpaper_path.as_deref());
             self.wallpaper.ensure_loaded(
                 &ctx,
-                snap.settings.ui.wallpaper_path.as_deref(),
+                effective_wp,
                 snap.settings.ui.blur_strength,
                 use_gpu_blur,
             );
@@ -3637,9 +4402,14 @@ impl eframe::App for ChampyApp {
                 canvas: palette.canvas,
                 scrim: snap.settings.ui.wallpaper_scrim.clamp(0.20, 0.90),
                 wallpaper: wp_opt,
+                transparent_mica: is_mica_like && self.initial_transparent,
             };
 
-            let nav_style = snap.settings.ui.nav_style;
+            let nav_style = if self.compact_window {
+                NavStyle::BottomPill
+            } else {
+                snap.settings.ui.nav_style
+            };
             let extra_bottom_pad = if nav_style == NavStyle::BottomPill { 76.0 } else { 0.0 };
 
             let sidebar_fill = if frosted.is_some() {
@@ -3694,6 +4464,20 @@ impl eframe::App for ChampyApp {
             if banner_key != "|" && banner_t < 1.0 {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
+            // Auto-dismiss transient status toasts after 5 seconds (never leave cancelled messages stuck)
+            if snap.status_toast.is_some() {
+                let elapsed = now_t - self.banner_shown_at;
+                if elapsed >= 5.0 {
+                    if let Ok(mut g) = self.backend.shared.lock() {
+                        g.status_toast = None;
+                    }
+                    snap.status_toast = None;
+                    self.last_banner_key.clear();
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((5.0 - elapsed).max(0.05)));
+                }
+            }
 
             let tab_t = (((now_t - self.tab_changed_at) / (0.20 * motion_scale as f64)) as f32).clamp(0.0, 1.0);
             if tab_t < 1.0 {
@@ -3734,9 +4518,15 @@ impl eframe::App for ChampyApp {
                                 ui.add_space(8.0);
                             }
                             if let Some(toast) = snap.status_toast.clone() {
+                                let lower = toast.to_lowercase();
+                                let toast_col = if lower.contains("отмен") || lower.contains("cancel") {
+                                    palette.ping_mid
+                                } else {
+                                    palette.ping_good
+                                };
                                 ui.scope(|ui| {
                                     ui.set_opacity(banner_t);
-                                    p_banner(ui, palette.ping_good, toast, || {
+                                    p_banner(ui, toast_col, toast, || {
                                         if let Ok(mut g) = self.backend.shared.lock() {
                                             g.status_toast = None;
                                         }
@@ -3761,6 +4551,8 @@ impl eframe::App for ChampyApp {
                                         &fade_bg,
                                         &mut self.logs_expanded,
                                         &mut self.show_config_json,
+                                        &mut self.log_search,
+                                        &mut self.log_level,
                                         motion_scale,
                                         extra_bottom_pad,
                                     ),
@@ -3779,6 +4571,24 @@ impl eframe::App for ChampyApp {
             if self.show_theme_import_modal {
                 self.render_theme_import_modal(&ctx, &palette, &snap);
             }
+            let mut proc_settings = snap.settings.clone();
+            let mut proc_changed = false;
+            self.process_picker.show_modal(&ctx, &palette, &mut proc_settings, &mut proc_changed, ru);
+            if proc_changed {
+                self.backend.send(BackendCmd::SaveSettings(proc_settings));
+            }
+            self.qr_modal.draw(&ctx, &palette, ru);
+            self.backup_modal.draw(&ctx, &palette, &self.backend, ru);
+            modals::draw_update_modal(&ctx, &palette, &snap, &self.backend, &mut self.show_update_modal);
+        }
+    }
+}
+
+impl Drop for ChampyApp {
+    fn drop(&mut self) {
+        if self.hwnd_raw != 0 {
+            unregister_global_hotkey(self.hwnd_raw, HOTKEY_ID_TOGGLE_VPN);
+            unregister_global_hotkey(self.hwnd_raw, HOTKEY_ID_FASTEST_SERVER);
         }
     }
 }
@@ -4106,6 +4916,9 @@ pub fn paint_scroll_edge_fade<R>(
     out: &egui::scroll_area::ScrollAreaOutput<R>,
     bg: &FadeBackdrop,
 ) {
+    if bg.transparent_mica {
+        return;
+    }
     let vp = out.inner_rect;
     if vp.height() < 24.0 || vp.width() < 2.0 {
         return;
@@ -4273,15 +5086,25 @@ fn pill_tag(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
 
 fn p_banner(ui: &mut egui::Ui, color: Color32, text: String, on_close: impl FnOnce()) {
     egui::Frame::new()
-        .fill(color.linear_multiply(0.18))
+        .fill(color.linear_multiply(0.16))
         .corner_radius(CornerRadius::same(14))
         .stroke(Stroke::NONE)
-        .inner_margin(egui::Margin::symmetric(14, 9))
+        .inner_margin(egui::Margin::symmetric(14, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(text).color(color).size(12.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("×").clicked() {
+                    let (cr, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().circle_filled(cr.center(), 10.0, color.linear_multiply(0.18));
+                    }
+                    icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(cr.center(), Vec2::splat(10.0)),
+                        Icon::Close,
+                        if resp.hovered() { color } else { color.linear_multiply(0.85) },
+                    );
+                    if resp.clicked() {
                         on_close();
                     }
                 });

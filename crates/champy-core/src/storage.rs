@@ -37,6 +37,7 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
@@ -85,11 +86,12 @@ impl AppPaths {
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        let Ok(raw) = fs::read_to_string(&self.settings_path) else {
+        let Ok(raw_file) = fs::read_to_string(&self.settings_path) else {
             return AppSettings::default();
         };
-        let mut settings: AppSettings = serde_json::from_str(&raw).unwrap_or_default();
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        let raw = raw_file.trim_start_matches('\u{FEFF}');
+        let mut settings: AppSettings = serde_json::from_str(raw).unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Some(conn) = val.get("connection") {
                 if conn.get("spoof").is_none() && conn.get("spoof_mode").is_some() {
                     settings.connection.spoof.mode = settings.connection.spoof_mode;

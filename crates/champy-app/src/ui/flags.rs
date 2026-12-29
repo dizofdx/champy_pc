@@ -205,6 +205,9 @@ fn embedded_twemoji_png(code_lower: &str) -> Option<&'static [u8]> {
         "ba" => include_bytes!("../../assets/flags/ba.png"),
         "mk" => include_bytes!("../../assets/flags/mk.png"),
         "me" => include_bytes!("../../assets/flags/me.png"),
+        "cn" => include_bytes!("../../assets/flags/cn.png"),
+        "ir" => include_bytes!("../../assets/flags/ir.png"),
+        "af" => include_bytes!("../../assets/flags/af.png"),
         _ => return None,
     })
 }
@@ -390,6 +393,43 @@ pub fn draw_flag_in_rect(
         Some("PL") => h2(painter, rect, r, Color32::WHITE, Color32::from_rgb(220, 20, 60)),
         Some("UA") => h2(painter, rect, r, Color32::from_rgb(0, 87, 183), Color32::from_rgb(255, 215, 0)),
         Some("SG") => h2(painter, rect, r, Color32::from_rgb(239, 51, 64), Color32::WHITE),
+        Some("ID") => h2(painter, rect, r, Color32::from_rgb(206, 17, 38), Color32::WHITE),
+        Some("CN") => {
+            painter.rect_filled(rect, r, Color32::from_rgb(222, 41, 16));
+            painter.circle_filled(
+                pos2(rect.left() + rect.width() * 0.28, rect.top() + rect.height() * 0.34),
+                rect.height() * 0.16,
+                Color32::from_rgb(255, 222, 0),
+            );
+        }
+        Some("IR") => h3(
+            painter,
+            rect,
+            r,
+            Color32::from_rgb(35, 159, 64),
+            Color32::WHITE,
+            Color32::from_rgb(218, 0, 0),
+        ),
+        Some("AF") => v3(
+            painter,
+            rect,
+            r,
+            Color32::from_rgb(28, 28, 28),
+            Color32::from_rgb(211, 32, 17),
+            Color32::from_rgb(0, 122, 54),
+        ),
+        Some("BR") => {
+            painter.rect_filled(rect, r, Color32::from_rgb(0, 156, 59));
+            let c = rect.center();
+            let dx = rect.width() * 0.32;
+            let dy = rect.height() * 0.32;
+            painter.add(Shape::convex_polygon(
+                vec![pos2(c.x, c.y - dy), pos2(c.x + dx, c.y), pos2(c.x, c.y + dy), pos2(c.x - dx, c.y)],
+                Color32::from_rgb(255, 223, 0),
+                Stroke::NONE,
+            ));
+            painter.circle_filled(c, rect.height() * 0.17, Color32::from_rgb(0, 39, 118));
+        }
         Some("FI") => cross(painter, rect, r, Color32::WHITE, Color32::from_rgb(0, 53, 128)),
         Some("SE") => cross(painter, rect, r, Color32::from_rgb(0, 106, 167), Color32::from_rgb(254, 204, 0)),
         Some("NO") => cross(painter, rect, r, Color32::from_rgb(186, 12, 47), Color32::from_rgb(0, 32, 91)),

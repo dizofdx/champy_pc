@@ -466,6 +466,190 @@ impl Default for WfpLeakPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BentoBlock {
+    Subscription,
+    Sparkline,
+    QuickToggles,
+    ExitIp,
+    Session,
+}
+
+impl BentoBlock {
+    pub const DEFAULT_ORDER: &'static [BentoBlock] = &[
+        Self::Subscription,
+        Self::Sparkline,
+        Self::QuickToggles,
+        Self::ExitIp,
+        Self::Session,
+    ];
+
+    pub fn label(self, ru: bool) -> &'static str {
+        match self {
+            Self::Subscription => if ru { "Подписка" } else { "Subscription" },
+            Self::Sparkline => if ru { "Спарклайн 60 с" } else { "60s sparkline" },
+            Self::QuickToggles => if ru { "Быстрые тумблеры" } else { "Quick toggles" },
+            Self::ExitIp => if ru { "Выходной IP" } else { "Exit IP" },
+            Self::Session => if ru { "Текущая сессия" } else { "Current session" },
+        }
+    }
+}
+
+pub fn normalize_bento_order(raw: &[BentoBlock]) -> Vec<BentoBlock> {
+    let mut out = Vec::with_capacity(BentoBlock::DEFAULT_ORDER.len());
+    for b in raw {
+        if !out.contains(b) {
+            out.push(*b);
+        }
+    }
+    for b in BentoBlock::DEFAULT_ORDER {
+        if !out.contains(b) {
+            out.push(*b);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoDatabasePreset {
+    XtlsOfficial,
+    LoyalsoldierEnhanced,
+    RunetfreedomRu,
+}
+
+impl Default for GeoDatabasePreset {
+    fn default() -> Self {
+        Self::XtlsOfficial
+    }
+}
+
+impl GeoDatabasePreset {
+    pub const ALL: &'static [GeoDatabasePreset] = &[
+        Self::XtlsOfficial,
+        Self::LoyalsoldierEnhanced,
+        Self::RunetfreedomRu,
+    ];
+
+    pub fn label(self, ru: bool) -> &'static str {
+        match self {
+            Self::XtlsOfficial => if ru { "XTLS/Xray (официальный)" } else { "XTLS/Xray (official)" },
+            Self::LoyalsoldierEnhanced => if ru { "Loyalsoldier (+ AdBlock)" } else { "Loyalsoldier (+ AdBlock)" },
+            Self::RunetfreedomRu => if ru { "RunetFreedom (РФ + AdBlock)" } else { "RunetFreedom (RU + AdBlock)" },
+        }
+    }
+
+    pub fn urls(self) -> (&'static str, &'static str, Option<&'static str>, Option<&'static str>) {
+        match self {
+            Self::XtlsOfficial => (
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+                Some("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat.sha256sum"),
+                Some("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"),
+            ),
+            Self::LoyalsoldierEnhanced => (
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+                Some("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat.sha256sum"),
+                Some("https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"),
+            ),
+            Self::RunetfreedomRu => (
+                "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat",
+                "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat",
+                Some("https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat.sha256sum"),
+                Some("https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum"),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsPreset {
+    Cloudflare,
+    Google,
+    Quad9,
+    AdGuard,
+    Custom,
+}
+
+impl DnsPreset {
+    pub const ALL: &'static [DnsPreset] = &[
+        Self::Cloudflare,
+        Self::Google,
+        Self::Quad9,
+        Self::AdGuard,
+        Self::Custom,
+    ];
+
+    pub fn label(self, ru: bool) -> &'static str {
+        match self {
+            Self::Cloudflare => "Cloudflare 1.1.1.1",
+            Self::Google => "Google 8.8.8.8",
+            Self::Quad9 => "Quad9 9.9.9.9",
+            Self::AdGuard => "AdGuard DNS",
+            Self::Custom => if ru { "Свой" } else { "Custom" },
+        }
+    }
+
+    pub fn servers(self) -> &'static [&'static str] {
+        match self {
+            Self::Cloudflare => &["1.1.1.1", "1.0.0.1"],
+            Self::Google => &["8.8.8.8", "8.8.4.4"],
+            Self::Quad9 => &["9.9.9.9", "149.112.112.112"],
+            Self::AdGuard => &["94.140.14.14", "94.140.15.15"],
+            Self::Custom => &[],
+        }
+    }
+
+    pub fn detect(servers: &[String]) -> Self {
+        let joined: Vec<&str> = servers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if joined == ["1.1.1.1", "8.8.8.8"] {
+            return Self::Cloudflare;
+        }
+        for preset in [Self::Cloudflare, Self::Google, Self::Quad9, Self::AdGuard] {
+            if joined == preset.servers() {
+                return preset;
+            }
+        }
+        Self::Custom
+    }
+}
+
+/// Validates a single DNS entry: IPv4/IPv6, `localhost`, DoH (`https://...`), DoT (`tls://...`), or `quic://...`.
+pub fn validate_dns_server(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 256 || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if t.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if t.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("tls://") || lower.starts_with("quic://") {
+        return url::Url::parse(t).is_ok_and(|u| u.host_str().is_some());
+    }
+    false
+}
+
+/// Returns true if `local_hour` (0..=23) falls in the scheduled light-theme window.
+pub fn is_light_hour(local_hour: u8, light_start: u8, dark_start: u8) -> bool {
+    let h = local_hour % 24;
+    let ls = light_start % 24;
+    let ds = dark_start % 24;
+    if ls == ds {
+        return false;
+    }
+    if ls < ds {
+        h >= ls && h < ds
+    } else {
+        h >= ls || h < ds
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionSettings {
@@ -477,6 +661,20 @@ pub struct ConnectionSettings {
     pub tun_ipv6: bool,
     pub tun_mtu: u32,
     pub tun_dns: Vec<String>,
+    pub enable_fakedns: bool,
+    pub kill_switch_enabled: bool,
+    pub auto_connect_on_start: bool,
+    pub auto_reconnect_on_resume: bool,
+    pub geo_preset: GeoDatabasePreset,
+    pub geo_auto_update: bool,
+    pub geo_last_updated_ms: i64,
+    pub check_updates_on_start: bool,
+    pub last_update_check_ms: i64,
+    pub hotkey_toggle_vpn: String,
+    pub hotkey_fastest_server: String,
+    pub desktop_notifications: bool,
+    pub notified_expiry_keys: BTreeMap<String, i64>,
+    pub last_used_profile_ids: Vec<String>,
     pub wfp_leak_preset: WfpLeakPreset,
     pub process_split_mode: ProcessSplitMode,
     pub process_list: Vec<String>,
@@ -511,7 +709,21 @@ impl Default for ConnectionSettings {
             bypass_lan: true,
             tun_ipv6: false,
             tun_mtu: DEFAULT_TUN_MTU,
-            tun_dns: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+            tun_dns: vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()],
+            enable_fakedns: false,
+            kill_switch_enabled: false,
+            auto_connect_on_start: false,
+            auto_reconnect_on_resume: true,
+            geo_preset: GeoDatabasePreset::XtlsOfficial,
+            geo_auto_update: false,
+            geo_last_updated_ms: 0,
+            check_updates_on_start: false,
+            last_update_check_ms: 0,
+            hotkey_toggle_vpn: "Ctrl+Alt+V".to_string(),
+            hotkey_fastest_server: "Ctrl+Alt+S".to_string(),
+            desktop_notifications: true,
+            notified_expiry_keys: BTreeMap::new(),
+            last_used_profile_ids: Vec::new(),
             wfp_leak_preset: WfpLeakPreset::DnsAndMisconfig,
             process_split_mode: ProcessSplitMode::BypassListed,
             process_list: Vec::new(),
@@ -679,6 +891,7 @@ pub struct HomeBentoSettings {
     /// Opt-in: stays `false` by default for privacy; fetches strictly via active SOCKS5h proxy.
     pub show_exit_ip: bool,
     pub mask_exit_ip: bool,
+    pub show_session: bool,
 }
 
 impl Default for HomeBentoSettings {
@@ -688,6 +901,7 @@ impl Default for HomeBentoSettings {
             show_quick_toggles: true,
             show_exit_ip: false,
             mask_exit_ip: true,
+            show_session: true,
         }
     }
 }
@@ -725,6 +939,14 @@ pub struct UiSettings {
     pub mask_addresses: bool,
     pub slow_animations: bool,
     pub home_bento: HomeBentoSettings,
+    pub bento_order: Vec<BentoBlock>,
+    pub wallpaper_slideshow_dir: Option<String>,
+    pub wallpaper_slideshow_minutes: u32,
+    pub theme_schedule_enabled: bool,
+    pub theme_light_start_hour: u8,
+    pub theme_dark_start_hour: u8,
+    pub animated_tray_icon: bool,
+    pub last_normal_window_size: Option<[f32; 2]>,
 }
 
 impl Default for UiSettings {
@@ -760,6 +982,14 @@ impl Default for UiSettings {
             mask_addresses: false,
             slow_animations: false,
             home_bento: HomeBentoSettings::default(),
+            bento_order: BentoBlock::DEFAULT_ORDER.to_vec(),
+            wallpaper_slideshow_dir: None,
+            wallpaper_slideshow_minutes: 15,
+            theme_schedule_enabled: false,
+            theme_light_start_hour: 8,
+            theme_dark_start_hour: 20,
+            animated_tray_icon: true,
+            last_normal_window_size: None,
         }
     }
 }
@@ -1069,6 +1299,41 @@ mod theme_tests {
             assert!(!mode.label_ru().contains("BYPASS_"));
             assert!(!mode.label_en().contains("BYPASS_"));
         }
+    }
+
+    #[test]
+    fn dns_validation_and_presets() {
+        assert!(validate_dns_server("1.1.1.1"));
+        assert!(validate_dns_server("2606:4700:4700::1111"));
+        assert!(validate_dns_server("https://dns.quad9.net/dns-query"));
+        assert!(validate_dns_server("tls://dns.adguard.com"));
+        assert!(!validate_dns_server("not a dns"));
+        assert!(!validate_dns_server("ftp://1.1.1.1"));
+        assert_eq!(
+            DnsPreset::detect(&["1.1.1.1".into(), "1.0.0.1".into()]),
+            DnsPreset::Cloudflare
+        );
+        assert_eq!(
+            DnsPreset::detect(&["1.1.1.1".into(), "8.8.8.8".into()]),
+            DnsPreset::Cloudflare
+        );
+        assert_eq!(
+            DnsPreset::detect(&["9.9.9.10".into()]),
+            DnsPreset::Custom
+        );
+    }
+
+    #[test]
+    fn theme_schedule_and_bento_order_normalize() {
+        assert!(is_light_hour(10, 8, 20));
+        assert!(!is_light_hour(22, 8, 20));
+        assert!(is_light_hour(23, 22, 6));
+        assert!(!is_light_hour(12, 22, 6));
+
+        let order = normalize_bento_order(&[BentoBlock::Session, BentoBlock::Session, BentoBlock::ExitIp]);
+        assert_eq!(order.len(), BentoBlock::DEFAULT_ORDER.len());
+        assert_eq!(order[0], BentoBlock::Session);
+        assert_eq!(order[1], BentoBlock::ExitIp);
     }
 }
 

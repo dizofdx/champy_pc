@@ -44,8 +44,10 @@ pub enum Icon {
     WinMin,
     WinMax,
     WinRestore,
+    CompactPanel,
     DownloadFile,
     UploadFile,
+    QrCode,
 }
 
 /// Paints crisp minimalist rounded vector icons directly via `egui::Painter`
@@ -485,6 +487,21 @@ fn paint_with_offset(
             p.rect_stroke(back, 1.2, Stroke::new(1.15, color), StrokeKind::Middle);
             p.rect_stroke(front, 1.2, Stroke::new(1.25, color), StrokeKind::Middle);
         }
+        Icon::CompactPanel => {
+            // Balanced mini-window frame matching WinMax height (no tall oval/"0" lookalike)
+            let frame = Rect::from_center_size(c, vec2(s * 1.15, s * 1.05));
+            p.rect_stroke(frame, 1.5, Stroke::new(1.25, color), StrokeKind::Middle);
+            let split_x = frame.right() - frame.width() * 0.36;
+            p.line_segment(
+                [pos2(split_x, frame.top() + 0.5), pos2(split_x, frame.bottom() - 0.5)],
+                Stroke::new(1.15, color),
+            );
+            p.rect_filled(
+                Rect::from_min_max(pos2(split_x + 0.6, frame.top() + 0.6), frame.right_bottom() - vec2(0.6, 0.6)),
+                egui::CornerRadius { nw: 0, ne: 1, sw: 0, se: 1 },
+                color.linear_multiply(0.35),
+            );
+        }
         Icon::DownloadFile => {
             p.line_segment([pos2(c.x, c.y - s * 0.62), pos2(c.x, c.y + s * 0.22)], st);
             p.add(Shape::line(vec![pos2(c.x - s * 0.34, c.y - s * 0.08), pos2(c.x, c.y + s * 0.26), pos2(c.x + s * 0.34, c.y - s * 0.08)], st));
@@ -494,6 +511,16 @@ fn paint_with_offset(
             p.line_segment([pos2(c.x, c.y + s * 0.28), pos2(c.x, c.y - s * 0.58)], st);
             p.add(Shape::line(vec![pos2(c.x - s * 0.34, c.y - s * 0.24), pos2(c.x, c.y - s * 0.58), pos2(c.x + s * 0.34, c.y - s * 0.24)], st));
             p.line_segment([pos2(c.x - s * 0.58, c.y + s * 0.58), pos2(c.x + s * 0.58, c.y + s * 0.58)], st);
+        }
+        Icon::QrCode => {
+            let swq = Stroke::new((s * 0.17).clamp(1.1, 1.8), color);
+            for (dx, dy) in [(-0.38, -0.38), (0.38, -0.38), (-0.38, 0.38)] {
+                let r = Rect::from_center_size(pos2(c.x + dx * s, c.y + dy * s), vec2(s * 0.48, s * 0.48));
+                p.rect_stroke(r, 1.0, swq, StrokeKind::Middle);
+            }
+            p.rect_filled(Rect::from_center_size(pos2(c.x + s * 0.22, c.y + s * 0.22), vec2(s * 0.22, s * 0.22)), 0.5, color);
+            p.rect_filled(Rect::from_center_size(pos2(c.x + s * 0.52, c.y + s * 0.52), vec2(s * 0.22, s * 0.22)), 0.5, color);
+            p.rect_filled(Rect::from_center_size(pos2(c.x + s * 0.52, c.y + s * 0.22), vec2(s * 0.18, s * 0.18)), 0.5, color);
         }
     }
 }

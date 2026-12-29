@@ -5,8 +5,10 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     INFINITE,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    FindWindowW, IsIconic, SendMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    SW_SHOW, WM_COPYDATA,
 };
 
 const MUTEX_NAME: &str = r"Local\dizofdx_champy_pc_single_instance";
@@ -33,6 +35,12 @@ impl SingleInstanceGuard {
     /// - Returns `None` if another instance is already running (after signaling it to
     ///   unminimize, exit tray, and focus its window).
     pub fn acquire_or_signal_existing() -> Option<Self> {
+        Self::acquire_or_signal_existing_with_uri(None)
+    }
+
+    /// Acquires the Single Instance mutex or forwards an optional URI argument to the
+    /// already-running primary window via `WM_COPYDATA` before exiting.
+    pub fn acquire_or_signal_existing_with_uri(uri: Option<&str>) -> Option<Self> {
         let mutex_w = wide(MUTEX_NAME);
         let event_w = wide(ACTIVATE_EVENT_NAME);
 
@@ -52,6 +60,9 @@ impl SingleInstanceGuard {
                 if !ev.is_null() {
                     let _ = SetEvent(ev);
                     CloseHandle(ev);
+                }
+                if let Some(u) = uri {
+                    send_uri_copydata(u);
                 }
                 // Best-effort Win32 unminimize/focus if the window already exists & is visible.
                 focus_existing_window_best_effort();
@@ -98,6 +109,29 @@ impl Drop for SingleInstanceGuard {
                 CloseHandle(self.mutex);
                 self.mutex = std::ptr::null_mut();
             }
+        }
+    }
+}
+
+fn send_uri_copydata(uri: &str) {
+    if uri.is_empty() || uri.len() > 16 * 1024 {
+        return;
+    }
+    let title_w = wide(WINDOW_TITLE);
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+        if !hwnd.is_null() {
+            let cds = COPYDATASTRUCT {
+                dwData: crate::window::COPYDATA_IMPORT_URI,
+                cbData: uri.len() as u32,
+                lpData: uri.as_ptr() as *mut std::ffi::c_void,
+            };
+            let _ = SendMessageW(
+                hwnd,
+                WM_COPYDATA,
+                0,
+                (&cds as *const COPYDATASTRUCT) as isize,
+            );
         }
     }
 }
