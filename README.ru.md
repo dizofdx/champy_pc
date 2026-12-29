@@ -11,7 +11,14 @@
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square)](https://github.com/dizofdx/champy_pc/releases/latest)
 [![License](https://img.shields.io/github/license/dizofdx/champy_pc?style=flat-square)](LICENSE)
 
-<!-- Скриншоты: добавляйте чистые кадры (без личных данных, URL подписок и IP) в docs/screenshots/ -->
+<p align="center">
+  <img src="docs/screenshots/desktop-sidebar.png" alt="champy_pc — десктопный вид с сайдбаром (Liquid Glass)" height="360">
+  &nbsp;
+  <img src="docs/screenshots/compact-pill.png" alt="champy_pc — компактный вид с нижней pill-панелью" height="360">
+</p>
+<p align="center">
+  <sub>Сайдбар и компактная нижняя pill-панель (тема Liquid Glass, тестовые данные подписки)</sub>
+</p>
 
 ## Возможности
 
@@ -41,7 +48,7 @@
 
 > **Про Windows SmartScreen.** Релизные сборки являются open-source и не подписаны платным EV-сертификатом, поэтому Windows SmartScreen может показать предупреждение *«Неизвестный издатель»*. Перед запуском сверьте хэш файла с `SHA256SUMS.txt` из того же релиза:
 > ```powershell
-> Get-FileHash .\champy_pc-0.1.0-windows-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\champy_pc-0.2.0-windows-x64-setup.exe -Algorithm SHA256
 > ```
 > При необходимости нажмите *«Подробнее» → «Выполнить в любом случае»*.
 
@@ -69,7 +76,7 @@ cargo test --workspace
 cargo build --release --workspace
 
 # 3. Упаковать portable.zip, setup.exe (если установлен ISCC) и SHA256SUMS.txt
-./scripts/package-release.ps1 -Version 0.1.0
+./scripts/package-release.ps1 -Version 0.2.0
 ```
 
 </details>

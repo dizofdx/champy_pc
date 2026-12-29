@@ -11,7 +11,14 @@ Native Windows VPN client written in pure **Rust** (`eframe 0.38` / `egui 0.38` 
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square)](https://github.com/dizofdx/champy_pc/releases/latest)
 [![License](https://img.shields.io/github/license/dizofdx/champy_pc?style=flat-square)](LICENSE)
 
-<!-- Screenshots: add clean captures (no personal data, subscription URLs, or IPs) under docs/screenshots/ -->
+<p align="center">
+  <img src="docs/screenshots/desktop-sidebar.png" alt="champy_pc desktop sidebar view (Liquid Glass)" height="360">
+  &nbsp;
+  <img src="docs/screenshots/compact-pill.png" alt="champy_pc compact floating pill view" height="360">
+</p>
+<p align="center">
+  <sub>Desktop Sidebar &amp; Compact Floating Pill layouts (Liquid Glass theme, demo subscription data)</sub>
+</p>
 
 ## Key Features
 
@@ -41,7 +48,7 @@ Download either package for Windows 10/11 (x64) from [Releases](https://github.c
 
 > **Windows SmartScreen:** Release binaries are open-source and not signed with a paid EV certificate, so Windows SmartScreen may show *Unknown publisher*. Verify the download against `SHA256SUMS.txt` from the same release before running:
 > ```powershell
-> Get-FileHash .\champy_pc-0.1.0-windows-x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\champy_pc-0.2.0-windows-x64-setup.exe -Algorithm SHA256
 > ```
 > If the checksum matches, choose *More info → Run anyway*.
 
@@ -69,7 +76,7 @@ cargo test --workspace
 cargo build --release --workspace
 
 # 3. Package portable.zip, setup.exe (if ISCC is installed), and SHA256SUMS.txt
-./scripts/package-release.ps1 -Version 0.1.0
+./scripts/package-release.ps1 -Version 0.2.0
 ```
 
 </details>
