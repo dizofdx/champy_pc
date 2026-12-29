@@ -10,7 +10,7 @@ pub const DEFAULT_TUN_DESC: &str = "Champy Wintun";
 pub const DEFAULT_TUN_MTU: u32 = 1500;
 pub const REGULAR_PING_CONCURRENCY: usize = 6;
 pub const BULK_PING_CONCURRENCY: usize = 6;
-pub const WIDGET_SPEED_INTERVAL_MS: u64 = 2_500;
+pub const SPEED_POLL_INTERVAL_MS: u64 = 2_500;
 pub const CONNECT_PING_DELAY_MS: u64 = 1_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -201,29 +201,29 @@ impl RoutingMode {
 
     pub fn label_ru(self) -> &'static str {
         match self {
-            Self::Disabled => "Весь трафик (без правил)",
-            Self::Global => "По подписке (Global)",
-            Self::BypassRu => "Обход РФ (BYPASS_RU)",
-            Self::BypassCn => "Обход Китая (BYPASS_CN)",
-            Self::BypassIr => "Обход Ирана (BYPASS_IR)",
-            Self::BypassAf => "Обход Афганистана (BYPASS_AF)",
-            Self::BypassId => "Обход Индонезии (BYPASS_ID)",
-            Self::BypassTr => "Обход Турции (BYPASS_TR)",
-            Self::BypassBr => "Обход Бразилии (BYPASS_BR)",
+            Self::Disabled => "Весь трафик",
+            Self::Global => "По подписке",
+            Self::BypassRu => "Обход РФ",
+            Self::BypassCn => "Обход Китая",
+            Self::BypassIr => "Обход Ирана",
+            Self::BypassAf => "Обход Афганистана",
+            Self::BypassId => "Обход Индонезии",
+            Self::BypassTr => "Обход Турции",
+            Self::BypassBr => "Обход Бразилии",
         }
     }
 
     pub fn label_en(self) -> &'static str {
         match self {
-            Self::Disabled => "All traffic (no rules)",
-            Self::Global => "Follow subscription (Global)",
-            Self::BypassRu => "Bypass Russia (RU)",
-            Self::BypassCn => "Bypass China (CN)",
-            Self::BypassIr => "Bypass Iran (IR)",
-            Self::BypassAf => "Bypass Afghanistan (AF)",
-            Self::BypassId => "Bypass Indonesia (ID)",
-            Self::BypassTr => "Bypass Turkey (TR)",
-            Self::BypassBr => "Bypass Brazil (BR)",
+            Self::Disabled => "All traffic",
+            Self::Global => "Follow subscription",
+            Self::BypassRu => "Bypass Russia",
+            Self::BypassCn => "Bypass China",
+            Self::BypassIr => "Bypass Iran",
+            Self::BypassAf => "Bypass Afghanistan",
+            Self::BypassId => "Bypass Indonesia",
+            Self::BypassTr => "Bypass Turkey",
+            Self::BypassBr => "Bypass Brazil",
         }
     }
 }
@@ -497,8 +497,6 @@ pub struct ConnectionSettings {
     pub prefer_service_for_tun: bool,
     pub autostart_windows: bool,
     pub close_to_tray: bool,
-    pub mini_widget_enabled: bool,
-    pub mini_widget_pos: Option<[f32; 2]>,
     pub http_port: u16,
     pub socks_port: u16,
 }
@@ -534,8 +532,6 @@ impl Default for ConnectionSettings {
             prefer_service_for_tun: true,
             autostart_windows: false,
             close_to_tray: true,
-            mini_widget_enabled: false,
-            mini_widget_pos: None,
             http_port: 10809,
             socks_port: 10808,
         }
@@ -591,23 +587,144 @@ pub struct LossSample {
     pub lost: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceMaterial {
+    LiquidGlass,
+    WindowsMica,
+    WindowsAcrylic,
+    SolidM3,
+    Amoled,
+}
+
+impl Default for SurfaceMaterial {
+    fn default() -> Self {
+        Self::LiquidGlass
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavStyle {
+    Sidebar,
+    Rail,
+    BottomPill,
+}
+
+impl Default for NavStyle {
+    fn default() -> Self {
+        Self::Sidebar
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GreetingMode {
+    Auto,
+    Custom,
+    Hidden,
+}
+
+impl Default for GreetingMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadingFontStyle {
+    Serif,
+    Sans,
+}
+
+impl Default for HeadingFontStyle {
+    fn default() -> Self {
+        Self::Serif
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconStyle {
+    Color,
+    Mono,
+    Accent,
+}
+
+impl Default for IconStyle {
+    fn default() -> Self {
+        Self::Color
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    Cover,
+    Contain,
+}
+
+impl Default for WallpaperFit {
+    fn default() -> Self {
+        Self::Cover
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeBentoSettings {
+    pub show_sparkline: bool,
+    pub show_quick_toggles: bool,
+    /// Opt-in: stays `false` by default for privacy; fetches strictly via active SOCKS5h proxy.
+    pub show_exit_ip: bool,
+    pub mask_exit_ip: bool,
+}
+
+impl Default for HomeBentoSettings {
+    fn default() -> Self {
+        Self {
+            show_sparkline: true,
+            show_quick_toggles: true,
+            show_exit_ip: false,
+            mask_exit_ip: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub theme_mode: ThemeMode,
     pub amoled: bool,
+    pub surface_material: SurfaceMaterial,
+    pub nav_style: NavStyle,
     pub accent: Accent,
     pub custom_accent_hex: String,
+    pub accent_saturation: f32,
     pub wallpaper_path: Option<String>,
     pub wallpaper_scrim: f32,
+    pub wallpaper_fit: WallpaperFit,
+    pub wallpaper_focal: [f32; 2],
+    pub wallpaper_vignette: f32,
+    pub wallpaper_palette: Vec<[u8; 3]>,
+    pub wallpaper_palette_index: Option<u8>,
     pub frosted_glass: bool,
     pub blur_strength: f32,
+    pub glass_opacity: f32,
+    pub specular_highlight: bool,
     pub font_choice: FontChoice,
+    pub heading_font_style: HeadingFontStyle,
+    pub greeting_mode: GreetingMode,
+    pub custom_greeting: String,
+    pub ui_scale: f32,
+    pub icon_style: IconStyle,
     pub flag_style: FlagStyle,
     pub language: UiLanguage,
     pub compact_server_list: bool,
     pub mask_addresses: bool,
     pub slow_animations: bool,
+    pub home_bento: HomeBentoSettings,
 }
 
 impl Default for UiSettings {
@@ -615,18 +732,342 @@ impl Default for UiSettings {
         Self {
             theme_mode: ThemeMode::Dark,
             amoled: false,
+            surface_material: SurfaceMaterial::LiquidGlass,
+            nav_style: NavStyle::Sidebar,
             accent: Accent::Olive,
             custom_accent_hex: "#C8DA9B".to_string(),
+            accent_saturation: 1.0,
             wallpaper_path: None,
             wallpaper_scrim: 0.62,
+            wallpaper_fit: WallpaperFit::Cover,
+            wallpaper_focal: [0.5, 0.5],
+            wallpaper_vignette: 0.22,
+            wallpaper_palette: Vec::new(),
+            wallpaper_palette_index: None,
             frosted_glass: true,
             blur_strength: 12.0,
+            glass_opacity: 0.86,
+            specular_highlight: true,
             font_choice: FontChoice::GoogleSans,
+            heading_font_style: HeadingFontStyle::Serif,
+            greeting_mode: GreetingMode::Auto,
+            custom_greeting: String::new(),
+            ui_scale: 1.0,
+            icon_style: IconStyle::Color,
             flag_style: FlagStyle::Twemoji,
             language: UiLanguage::Ru,
             compact_server_list: false,
             mask_addresses: false,
             slow_animations: false,
+            home_bento: HomeBentoSettings::default(),
+        }
+    }
+}
+
+/// Strictly whitelisted shareable theme preset (`champy-theme:v1:<base64url>` or `.json`).
+/// NEVER contains `wallpaper_path`, local filesystem paths, subscription URLs, HWIDs, or network config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemePresetV1 {
+    pub schema_version: u8,
+    pub name: String,
+    pub theme_mode: ThemeMode,
+    pub surface_material: SurfaceMaterial,
+    pub nav_style: NavStyle,
+    pub accent: Accent,
+    pub custom_accent_hex: String,
+    pub accent_saturation: f32,
+    pub wallpaper_scrim: f32,
+    pub wallpaper_fit: WallpaperFit,
+    pub wallpaper_vignette: f32,
+    pub blur_strength: f32,
+    pub glass_opacity: f32,
+    pub specular_highlight: bool,
+    pub font_choice: FontChoice,
+    pub heading_font_style: HeadingFontStyle,
+    pub ui_scale: f32,
+    pub icon_style: IconStyle,
+    pub flag_style: FlagStyle,
+    pub compact_server_list: bool,
+    pub slow_animations: bool,
+}
+
+impl Default for ThemePresetV1 {
+    fn default() -> Self {
+        Self::from_ui(&UiSettings::default(), "Chumpy Olive")
+    }
+}
+
+impl ThemePresetV1 {
+    pub const PREFIX: &'static str = "champy-theme:v1:";
+    pub const MAX_IMPORT_BYTES: usize = 16 * 1024;
+
+    pub fn from_ui(ui: &UiSettings, name: &str) -> Self {
+        Self {
+            schema_version: 1,
+            name: sanitize_preset_name(name),
+            theme_mode: ui.theme_mode,
+            surface_material: ui.surface_material,
+            nav_style: ui.nav_style,
+            accent: ui.accent,
+            custom_accent_hex: normalize_hex_color(&ui.custom_accent_hex),
+            accent_saturation: ui.accent_saturation.clamp(0.0, 1.5),
+            wallpaper_scrim: ui.wallpaper_scrim.clamp(0.25, 0.88),
+            wallpaper_fit: ui.wallpaper_fit,
+            wallpaper_vignette: ui.wallpaper_vignette.clamp(0.0, 0.90),
+            blur_strength: ui.blur_strength.clamp(2.0, 24.0),
+            glass_opacity: ui.glass_opacity.clamp(0.35, 0.98),
+            specular_highlight: ui.specular_highlight,
+            font_choice: ui.font_choice,
+            heading_font_style: ui.heading_font_style,
+            ui_scale: snap_ui_scale(ui.ui_scale),
+            icon_style: ui.icon_style,
+            flag_style: ui.flag_style,
+            compact_server_list: ui.compact_server_list,
+            slow_animations: ui.slow_animations,
+        }
+    }
+
+    pub fn built_ins() -> Vec<ThemePresetV1> {
+        vec![
+            ThemePresetV1 {
+                name: "Chumpy Olive".to_string(),
+                theme_mode: ThemeMode::Dark,
+                surface_material: SurfaceMaterial::LiquidGlass,
+                accent: Accent::Olive,
+                accent_saturation: 1.0,
+                wallpaper_scrim: 0.62,
+                blur_strength: 12.0,
+                glass_opacity: 0.86,
+                specular_highlight: true,
+                wallpaper_vignette: 0.22,
+                ..Self::default()
+            },
+            ThemePresetV1 {
+                name: "Cyber Glass".to_string(),
+                theme_mode: ThemeMode::Dark,
+                surface_material: SurfaceMaterial::LiquidGlass,
+                accent: Accent::Sky,
+                custom_accent_hex: "#67D5FF".to_string(),
+                accent_saturation: 1.25,
+                wallpaper_scrim: 0.54,
+                blur_strength: 16.0,
+                glass_opacity: 0.72,
+                specular_highlight: true,
+                wallpaper_vignette: 0.36,
+                ..Self::default()
+            },
+            ThemePresetV1 {
+                name: "Mica Clean".to_string(),
+                theme_mode: ThemeMode::System,
+                surface_material: SurfaceMaterial::WindowsMica,
+                accent: Accent::Adaptive,
+                accent_saturation: 0.95,
+                wallpaper_scrim: 0.65,
+                blur_strength: 10.0,
+                glass_opacity: 0.82,
+                specular_highlight: true,
+                wallpaper_vignette: 0.0,
+                heading_font_style: HeadingFontStyle::Sans,
+                ..Self::default()
+            },
+            ThemePresetV1 {
+                name: "AMOLED Mono".to_string(),
+                theme_mode: ThemeMode::Amoled,
+                surface_material: SurfaceMaterial::Amoled,
+                accent: Accent::Mono,
+                accent_saturation: 0.0,
+                wallpaper_scrim: 0.82,
+                blur_strength: 8.0,
+                glass_opacity: 0.94,
+                specular_highlight: false,
+                wallpaper_vignette: 0.0,
+                icon_style: IconStyle::Mono,
+                ..Self::default()
+            },
+        ]
+    }
+
+    pub fn apply_to(&self, ui: &mut UiSettings) {
+        ui.theme_mode = self.theme_mode;
+        ui.surface_material = self.surface_material;
+        ui.amoled = self.surface_material == SurfaceMaterial::Amoled || self.theme_mode == ThemeMode::Amoled;
+        ui.frosted_glass = self.surface_material == SurfaceMaterial::LiquidGlass;
+        ui.nav_style = self.nav_style;
+        ui.accent = self.accent;
+        ui.custom_accent_hex = normalize_hex_color(&self.custom_accent_hex);
+        ui.accent_saturation = self.accent_saturation.clamp(0.0, 1.5);
+        ui.wallpaper_scrim = self.wallpaper_scrim.clamp(0.25, 0.88);
+        ui.wallpaper_fit = self.wallpaper_fit;
+        ui.wallpaper_vignette = self.wallpaper_vignette.clamp(0.0, 0.90);
+        ui.blur_strength = self.blur_strength.clamp(2.0, 24.0);
+        ui.glass_opacity = self.glass_opacity.clamp(0.35, 0.98);
+        ui.specular_highlight = self.specular_highlight;
+        ui.font_choice = self.font_choice;
+        ui.heading_font_style = self.heading_font_style;
+        ui.ui_scale = snap_ui_scale(self.ui_scale);
+        ui.icon_style = self.icon_style;
+        ui.flag_style = self.flag_style;
+        ui.compact_server_list = self.compact_server_list;
+        ui.slow_animations = self.slow_animations;
+        ui.wallpaper_palette_index = None;
+    }
+
+    pub fn export_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.sanitized()).map_err(|e| format!("encode theme json: {e}"))
+    }
+
+    pub fn export_compact(&self) -> Result<String, String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        let json = serde_json::to_vec(&self.sanitized()).map_err(|e| format!("encode theme: {e}"))?;
+        Ok(format!("{}{}", Self::PREFIX, URL_SAFE_NO_PAD.encode(json)))
+    }
+
+    pub fn import_from_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Пустая строка темы".to_string());
+        }
+        if trimmed.len() > Self::MAX_IMPORT_BYTES {
+            return Err("Файл или строка темы превышает лимит 16 КБ".to_string());
+        }
+        let json_bytes = if let Some(b64) = trimmed.strip_prefix(Self::PREFIX) {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(b64.trim())
+                .map_err(|_| "Некорректный формат строки champy-theme:v1:".to_string())?;
+            if bytes.len() > Self::MAX_IMPORT_BYTES {
+                return Err("Распакованный пресет превышает 16 КБ".to_string());
+            }
+            bytes
+        } else {
+            trimmed.as_bytes().to_vec()
+        };
+        let preset: ThemePresetV1 =
+            serde_json::from_slice(&json_bytes).map_err(|e| format!("Некорректный JSON темы: {e}"))?;
+        if preset.schema_version != 1 {
+            return Err(format!("Неподдерживаемая версия схемы темы: {}", preset.schema_version));
+        }
+        Ok(preset.sanitized())
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            schema_version: 1,
+            name: sanitize_preset_name(&self.name),
+            theme_mode: self.theme_mode,
+            surface_material: self.surface_material,
+            nav_style: self.nav_style,
+            accent: self.accent,
+            custom_accent_hex: normalize_hex_color(&self.custom_accent_hex),
+            accent_saturation: self.accent_saturation.clamp(0.0, 1.5),
+            wallpaper_scrim: self.wallpaper_scrim.clamp(0.25, 0.88),
+            wallpaper_fit: self.wallpaper_fit,
+            wallpaper_vignette: self.wallpaper_vignette.clamp(0.0, 0.90),
+            blur_strength: self.blur_strength.clamp(2.0, 24.0),
+            glass_opacity: self.glass_opacity.clamp(0.35, 0.98),
+            specular_highlight: self.specular_highlight,
+            font_choice: self.font_choice,
+            heading_font_style: self.heading_font_style,
+            ui_scale: snap_ui_scale(self.ui_scale),
+            icon_style: self.icon_style,
+            flag_style: self.flag_style,
+            compact_server_list: self.compact_server_list,
+            slow_animations: self.slow_animations,
+        }
+    }
+}
+
+pub fn snap_ui_scale(scale: f32) -> f32 {
+    if scale < 0.95 {
+        0.9
+    } else if scale > 1.05 {
+        1.1
+    } else {
+        1.0
+    }
+}
+
+pub fn normalize_hex_color(raw: &str) -> String {
+    let cleaned = raw.trim().trim_start_matches('#');
+    if cleaned.len() == 6 && cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("#{}", cleaned.to_ascii_uppercase())
+    } else {
+        "#C8DA9B".to_string()
+    }
+}
+
+fn sanitize_preset_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    let t = clean.trim();
+    if t.is_empty() {
+        "Custom Theme".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExitIpInfo {
+    pub ip: String,
+    pub country_code: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub fetched_at_ms: i64,
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn theme_preset_roundtrip_and_sanitization() {
+        let mut ui = UiSettings::default();
+        ui.wallpaper_path = Some(r"C:\secret\user\wall.png".to_string());
+        ui.accent_saturation = 9.0;
+        ui.glass_opacity = 0.01;
+        ui.blur_strength = 999.0;
+        ui.custom_accent_hex = "not-a-color".to_string();
+        ui.ui_scale = 1.4;
+
+        let preset = ThemePresetV1::from_ui(&ui, "Test\nTheme\tName");
+        let compact = preset.export_compact().expect("compact export");
+        assert!(compact.starts_with(ThemePresetV1::PREFIX));
+        assert!(!compact.contains("wall.png"));
+
+        let imported = ThemePresetV1::import_from_str(&compact).expect("import compact");
+        assert_eq!(imported.schema_version, 1);
+        assert_eq!(imported.accent_saturation, 1.5);
+        assert_eq!(imported.glass_opacity, 0.35);
+        assert_eq!(imported.blur_strength, 24.0);
+        assert_eq!(imported.custom_accent_hex, "#C8DA9B");
+        assert_eq!(imported.ui_scale, 1.1);
+        assert!(!imported.name.contains('\n'));
+
+        let mut target = UiSettings::default();
+        target.wallpaper_path = Some("keep_local.png".to_string());
+        imported.apply_to(&mut target);
+        assert_eq!(target.wallpaper_path.as_deref(), Some("keep_local.png"));
+    }
+
+    #[test]
+    fn theme_preset_rejects_bad_version_and_oversize() {
+        assert!(ThemePresetV1::import_from_str(r#"{"schema_version": 99}"#).is_err());
+        let big = "a".repeat(ThemePresetV1::MAX_IMPORT_BYTES + 10);
+        assert!(ThemePresetV1::import_from_str(&big).is_err());
+    }
+
+    #[test]
+    fn routing_labels_have_no_raw_bypass_codes() {
+        for mode in RoutingMode::ALL {
+            assert!(!mode.label_ru().contains("BYPASS_"));
+            assert!(!mode.label_en().contains("BYPASS_"));
         }
     }
 }
@@ -643,7 +1084,7 @@ pub const PING_MEASURING: i64 = -2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct WidgetTelemetry {
+pub struct TunnelTelemetry {
     pub down_bps: u64,
     pub up_bps: u64,
     /// `None` = never measured, `PING_FAILED` = -1, `PING_MEASURING` = -2, `>= 0` = ms.
@@ -652,7 +1093,7 @@ pub struct WidgetTelemetry {
     pub ping_updated_at_ms: i64,
 }
 
-impl WidgetTelemetry {
+impl TunnelTelemetry {
     pub fn patch_speed(&mut self, down_bps: u64, up_bps: u64, now_ms: i64) {
         self.down_bps = down_bps;
         self.up_bps = up_bps;

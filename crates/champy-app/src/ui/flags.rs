@@ -209,6 +209,65 @@ fn embedded_twemoji_png(code_lower: &str) -> Option<&'static [u8]> {
     })
 }
 
+/// Signature M3 Expressive scalloped "cookie" badge for Balancer auto-select profiles.
+/// Displays a high-contrast `Icon::AutoSelect` glyph instead of a stray country code like `AQ`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_balancer_badge(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    anim_key: &str,
+    active: bool,
+    outer_size: f32,
+    active_bg: Color32,
+    on_active: Color32,
+    inactive_bg: Color32,
+    inactive_fg: Color32,
+    motion_scale: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(outer_size), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    let badge_id = egui::Id::unique(("cookie_pop_bal", anim_key));
+    let pop_t = ctx.animate_bool_with_time_and_easing(
+        badge_id,
+        active,
+        0.21 * motion_scale,
+        crate::ui::theme::ease_m3_standard,
+    );
+    let base_r = outer_size * 0.44;
+    if pop_t > 0.02 {
+        let scale = 0.78 + 0.22 * pop_t;
+        let rot = (ctx.input(|i| i.time) as f32) * (std::f32::consts::TAU / (14.0 * motion_scale));
+        if active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        let steps = 72usize;
+        let mut pts = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let theta = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let r = base_r * scale * (1.0 + 0.095 * (12.0 * (theta - rot)).cos());
+            pts.push(pos2(center.x + r * theta.cos(), center.y + r * theta.sin()));
+        }
+        let col = Color32::from_rgba_unmultiplied(
+            active_bg.r(),
+            active_bg.g(),
+            active_bg.b(),
+            (active_bg.a() as f32 * pop_t.clamp(0.0, 1.0)) as u8,
+        );
+        painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+    if pop_t < 0.98 {
+        painter.circle_filled(center, base_r * 0.96, inactive_bg);
+    }
+    let glyph_col = crate::ui::theme::lerp_color(inactive_fg, on_active, pop_t);
+    crate::ui::icons::paint(
+        painter,
+        Rect::from_center_size(center, egui::Vec2::splat(outer_size * 0.50)),
+        crate::ui::icons::Icon::AutoSelect,
+        glyph_col,
+    );
+}
+
 /// Signature M3 Expressive scalloped "cookie" badge (`ScallopedFlagBadge`)
 /// surrounding the active server's flag on Servers & Home cards.
 /// When active, springs in (`scale` pop-in) and slowly rotates the cookie around
@@ -233,19 +292,17 @@ pub fn draw_scalloped_flag_badge(
     let center = rect.center();
 
     let badge_id = egui::Id::unique(("cookie_pop", anim_key));
-    let pop_t = ctx.animate_bool_with_time(badge_id, active, 0.30 * motion_scale);
+    let pop_t = ctx.animate_bool_with_time_and_easing(
+        badge_id,
+        active,
+        0.21 * motion_scale,
+        crate::ui::theme::ease_m3_standard,
+    );
     let base_r = outer_size * 0.44;
 
     if pop_t > 0.02 {
-        // Spring overshoot scale on activation + slow continuous clockwise rotation!
-        let overshoot = if active && pop_t < 1.0 {
-            let s = 1.70158_f32;
-            let x = pop_t - 1.0;
-            1.0 + (s + 1.0) * x * x * x + s * x * x
-        } else {
-            pop_t
-        };
-        let scale = 0.68 + 0.32 * overshoot;
+        // Smooth M3 Standard scale-in (zero overshoot) + slow continuous clockwise rotation.
+        let scale = 0.78 + 0.22 * pop_t;
         let rot = (ctx.input(|i| i.time) as f32) * (std::f32::consts::TAU / (14.0 * motion_scale));
         if active {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));

@@ -4,8 +4,14 @@
 
 # External runtime binaries (never commit binaries; fetched by SHA-256 in scripts/CI)
 /dist/
+/release/
 /runtime/
+/assets-runtime/
 /build/
+xray.exe
+wintun.dll
+geoip.dat
+geosite.dat
 *.exe
 *.dll
 *.sys
@@ -18,6 +24,7 @@ asset-hashes.json
 
 # Local runtime state, databases, secrets, logs
 *.db
+*.db*
 *.db-wal
 *.db-shm
 *.sqlite
@@ -38,3 +45,6 @@ config.runtime.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Temporary visual verification screenshots
+verify_*.png

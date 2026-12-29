@@ -1,24 +1,61 @@
 # champy_pc
 
-Нативный Rust Windows VPN-клиент на базе **XTLS/Xray-core** (`v26.12.22`) и **Wintun** (`0.14.1`) без WebView2 (`egui`/`eframe`), вдохновлённый Android-форком `champy`.
+Нативный Windows VPN-клиент на чистом **Rust** (`eframe 0.38` / `egui 0.38` / `glow`, без WebView2) на базе **XTLS/Xray-core** (`v26.12.22`) и **Wintun** (`0.14.1`), вдохновлённый Material 3 Expressive и проектом `champy`.
+
+## Возможности
+- **Режимы туннеля**:
+  - **System Proxy** (`http` + `socks` с автоматическим снимком и откатом WinINet);
+  - **Native TUN** (`wintun.dll 0.14.1`, защита от утечек DNS через WFP, маршрутизация IPv6 с проверкой реестра Windows, split-tunneling по процессам Windows, graceful `CTRL_BREAK_EVENT` + откат `WeakHostSend`).
+- **Материалы и кастомизация**:
+  - бесшовный frameless titlebar с поддержкой **Windows 11 Snap Layouts** (`SetWindowSubclass`);
+  - **Liquid Glass** (2-проходный GPU Kawase Blur + мягкий верхний световой блик), экспериментальные **Windows 11 Mica / Acrylic**, **Solid M3** и **AMOLED**;
+  - переключаемая навигация: **Сайдбар** / **Узкий Rail** / **Плавающая нижняя pill-панель**;
+  - авто-палитра из 4 доминантных цветов обоев (OKLab k-means), акцент Windows, HEX и слайдер насыщенности;
+  - живые обои (`PNG/JPG/JPEG/WebP`, анимированные `GIF/WebP` и `MP4`-луп через Windows Media Foundation) с автопаузой в трее и при сворачивании;
+  - пресеты тем (*Chumpy Olive*, *Cyber Glass*, *Mica Clean*, *AMOLED Mono*) и безопасный whitelist-экспорт/импорт тем (`champy-theme:v1:...` / `.json`, без локальных путей и подписок).
+- **Удобство и протоколы**:
+  - `VLESS/Reality`, `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `WireGuard`, `SOCKS/HTTP`, raw Xray JSON, Clash YAML;
+  - конструктор Bento на Главной: карточка подписки (`subscription-userinfo`), 60-секундный спарклайн скорости, быстрые тумблеры (`Обход РФ` / `LAN` / `Спуффер`) и опциональная карточка выходного IP (строго через активный SOCKS5h);
+  - спуффер **Happ / INCY / Off**, режим **`#DIR`** (плоский список всех подписок), автопереключение **`#expiemember`** (Wi-Fi ↔ Ethernet / SSID), **Single Instance**, живые графики и логи ядра.
+
+## Установка: Setup `.exe` vs Portable `.zip`
+На странице [Releases](https://github.com/dizofdx/champy_pc/releases) доступны два варианта для Windows 10/11 (x64):
+
+| Вариант | Где хранятся данные | Служба `ChampyVpnService` | Когда выбирать |
+| --- | --- | --- | --- |
+| **`champy_pc-<ver>-windows-x64-setup.exe`** | `%LOCALAPPDATA%\dizofdx\champy_pc\data` | Опциональная установка галочкой (Native TUN без повторных UAC) | Основной ПК, обычная установка в `Program Files\champy_pc` |
+| **`champy_pc-<ver>-windows-x64-portable.zip`** | Подпапка `data\` рядом с `champy.exe` (включён маркер `portable`) | Не устанавливается (портативный UAC-helper `champy-service.exe --helper`) | Флешка, переносная папка, запуск без установки |
+
+> **Про Windows SmartScreen.** Релизные сборки являются open-source и не подписаны платным EV-сертификатом, поэтому Windows SmartScreen может показать предупреждение *«Неизвестный издатель»*. Перед запуском сверьте хэш файла с `SHA256SUMS.txt` из того же релиза:
+> ```powershell
+> Get-FileHash .\champy_pc-0.1.0-windows-x64-setup.exe -Algorithm SHA256
+> ```
+> При необходимости нажмите *«Подробнее» → «Выполнить в любом случае»*.
 
 ## Архитектура workspace
-- `crates/champy-core` — парсеры протоколов (`VLESS/Reality`, `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `WireGuard`, `SOCKS/HTTP`, raw Xray JSON, Clash YAML, sing-box outbounds), `SubscriptionHeaders`, `GeodataSources`, `XrayConfigBuilder`, `#DIR` (`unmergeConfigs`), `#expiemember` (debounce `3 s`), SQLite (WAL), gRPC HTTP/2 `StatsService` без `protoc`, IPC-валидация.
-- `crates/champy-win` — WinINet System Proxy (со снимком и откатом), `xray.exe` (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + graceful `CTRL_BREAK_EVENT` + Job Object `KILL_ON_JOB_CLOSE`), восстановление `WeakHostSend` (IPv4/IPv6), IP Helper API + WLAN SSID, SDDL Named Pipe DACL, Windows accent/theme, DPAPI, SHA-256 верификация бинарников.
-- `crates/champy-service` — привилегированный helper/служба (`--service` для C2 без постоянных UAC и `--helper` для C3 portable mode через `runas`), строгий whitelist RPC, проверка SHA-256 `xray.exe` и `wintun.dll`, `HandlerService` hot-probe для пинга при активном TUN.
-- `crates/champy-app` — нативный Rust UI (`Material 3 Expressive` / Bento / `AMOLED` / Windows Accent / `InterVariable`), системный трей, frameless/topmost мини-виджет (уничтожается при выключении), `#DIR` плоский список с виртуализацией и `Semaphore(6)`, `#expiemember` Wi-Fi ↔ Ethernet / SSID.
+- `crates/champy-core` — парсеры протоколов, `XrayConfigBuilder`, `#DIR`, `#expiemember`, `ThemePresetV1`, SQLite (WAL), gRPC `StatsService`.
+- `crates/champy-win` — WinINet, Job Object + `CTRL_BREAK_EVENT`, `WeakHostSend`, WLAN/IP Helper, SDDL Named Pipe, DWM Mica/Acrylic + Snap Layouts, Media Foundation MP4 decoder, SHA-256 проверка ассетов.
+- `crates/champy-service` — привилегированный процесс `champy-service.exe` (`--service` / `--install` / `--uninstall` / `--helper`).
+- `crates/champy-app` — нативный GUI (`champy.exe`), трей, живые обои, GPU Kawase Blur, контроллер ядра.
 
-## Загрузка бинарных зависимостей (без коммита в Git)
+## Сборка из исходников
+Требуется Windows x64, Rust (`stable`, MSVC) и (опционально для `.exe`-установщика) [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+
 ```powershell
+# 1. Скачать официальные Xray-core v26.12.22 и Wintun 0.14.1 с проверкой SHA-256
 ./scripts/fetch-assets.ps1 -OutDir runtime
-```
-Скрипт загружает официальные `Xray-windows-64.zip` (`v26.12.22`, `MPL-2.0`) и `wintun-0.14.1.zip` (`prebuilt-binaries-license.txt`), проверяет SHA-256, формирует `asset-hashes.json` и копирует уведомления лицензий.
 
-## Локальная сборка и тесты
-```powershell
-cargo test --workspace --exclude champy-app
+# 2. Запустить тесты и собрать release
+cargo test --workspace
 cargo build --release --workspace
+
+# 3. Упаковать portable.zip, setup.exe (если установлен ISCC) и SHA256SUMS.txt
+./scripts/package-release.ps1 -Version 0.1.0
 ```
+
+## Безопасность
+Репозиторий не содержит реальных URL подписок, токенов, HWID, локальных БД SQLite, `settings.json`, `xray.exe` и `wintun.dll`. Внешние бинарники всегда подтягиваются из официальных релизов с проверкой закреплённых SHA-256.
 
 ## Лицензии
-Код `champy_pc` распространяется под лицензией MIT ([LICENSE](LICENSE)). Дистрибутивы включают тексты лицензий `XTLS/Xray-core` (`MPL-2.0`), `Wintun` (`prebuilt-binaries-license.txt`) и `champy` (`MIT`).
+- Код `champy_pc`: **MIT** ([LICENSE](LICENSE)).
+- Сторонние компоненты и шрифты: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}"
+          $clean = $raw.TrimStart('v', 'V')
+          "tag=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag=$raw version=$clean"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.toml', '**/Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is available
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            Write-Host "ISCC not found, installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "[OK] Found Inno Setup at $iscc"
+          }
+
+      - name: Build release, fetch assets, package Setup EXE, Portable ZIP & SHA256SUMS
+        shell: pwsh
+        run: |
+          ./scripts/package-release.ps1 -Version "${{ steps.ver.outputs.version }}"
+          Get-ChildItem dist/*.exe, dist/*.zip, dist/SHA256SUMS.txt | Select-Object Name, Length
+
+      - name: Write release notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $sums = (Get-Content dist/SHA256SUMS.txt -Raw).TrimEnd()
+          $template = @'
+          ## champy_pc __TAG__
+
+          Нативный Windows x64 VPN-клиент на чистом Rust (`eframe 0.38` / `egui 0.38` / `glow`) на базе **XTLS/Xray-core v26.12.22** и **Wintun 0.14.1**.
+
+          ### Ключевые возможности
+          - **System Proxy + Native TUN** (служба `ChampyVpnService` для работы без повторных UAC, портативный helper, WFP-защита от утечек DNS, split-tunneling по процессам Windows, откат WinINet и `WeakHostSend`).
+          - **Material 3 Expressive + Liquid Glass**: бесшовный frameless titlebar с Windows 11 Snap Layouts, 2-проходный GPU Kawase Blur, экспериментальные Windows 11 Mica/Acrylic, Solid M3 и AMOLED.
+          - **Гибкая кастомизация**: навигация `Сайдбар` / `Узкий Rail` / `Нижняя pill`, авто-палитра из обоев, живые обои (`GIF`/`WebP`/`MP4` с автопаузой), пресеты тем и whitelist-экспорт/импорт (`champy-theme:v1:...`).
+          - **Удобства**: спуффер Happ/INCY/Off, `#DIR`, автопереключение `#expiemember`, конструктор Bento на Главной, опциональный Exit IP через SOCKS5h, Single Instance, статистика и логи ядра.
+
+          ### Какой файл выбрать
+          - **`champy_pc-__VER__-windows-x64-setup.exe`** — установщик в `Program Files\champy_pc` (Русский / English), ярлыки, автозапуск и опциональная установка службы `ChampyVpnService`. Данные хранятся в `%LOCALAPPDATA%\dizofdx\champy_pc\data`.
+          - **`champy_pc-__VER__-windows-x64-portable.zip`** — портативная сборка (включён маркер `portable`), все данные сохраняются рядом в папке `data\`.
+
+          > **Примечание о Windows SmartScreen:** сборка open-source и не подписана EV-сертификатом, поэтому SmartScreen может предупредить о неизвестном издателе. Сверьте SHA-256 перед запуском.
+
+          ### Контрольные суммы (SHA-256)
+          ```text
+          __SUMS__
+          ```
+          '@
+          $notes = $template.Replace('__TAG__', $tag).Replace('__VER__', $ver).Replace('__SUMS__', $sums)
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("dist/RELEASE_NOTES.md", $notes + "`n", $utf8NoBom)
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: champy_pc-windows-x64-${{ steps.ver.outputs.version }}
+          path: |
+            dist/champy_pc-${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            dist/champy_pc-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: champy_pc ${{ steps.ver.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/champy_pc-${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            dist/champy_pc-${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt

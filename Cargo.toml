@@ -31,13 +31,16 @@ prost = "0.14"
 chrono = { version = "0.4", features = ["serde"] }
 regex = "1.11"
 windows-sys = "0.61"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation"] }
+raw-window-handle = "0.6"
+glow = "0.17"
 windows-service = "0.8"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "links", "clipboard"] }
 egui = "0.38"
 tray-icon = "0.29"
 rfd = "0.18"
 arboard = "3.7"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 champy-core = { path = "crates/champy-core" }
 champy-win = { path = "crates/champy-win" }

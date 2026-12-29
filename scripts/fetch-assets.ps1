@@ -110,6 +110,16 @@ try {
     if (Test-Path $ownLic) {
         Copy-Item $ownLic (Join-Path $LicensesOut "CHAMPY_PC_MIT.txt") -Force
     }
+    $thirdPartyMd = Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md"
+    if (Test-Path $thirdPartyMd) {
+        Copy-Item $thirdPartyMd (Join-Path $LicensesOut "THIRD_PARTY_LICENSES.md") -Force
+    }
+    foreach ($fontLic in @("GoogleSans-OFL.txt", "Lora-OFL.txt")) {
+        $src = Join-Path $RepoRoot "crates\champy-app\assets\fonts\$fontLic"
+        if (Test-Path $src) {
+            Copy-Item $src (Join-Path $LicensesOut $fontLic) -Force
+        }
+    }
 
     $manifest = [ordered]@{
         xray_version     = $XrayVersion

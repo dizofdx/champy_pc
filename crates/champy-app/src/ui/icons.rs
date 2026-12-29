@@ -6,7 +6,7 @@ pub enum Icon {
     Globe,
     Route,
     Network,
-    Widget,
+    TrayGrid,
     Power,
     Plus,
     Refresh,
@@ -38,6 +38,14 @@ pub enum Icon {
     Loss,
     ListCompact,
     Speed,
+    AutoSelect,
+    Eye,
+    Palette,
+    WinMin,
+    WinMax,
+    WinRestore,
+    DownloadFile,
+    UploadFile,
 }
 
 /// Paints crisp minimalist rounded vector icons directly via `egui::Painter`
@@ -167,7 +175,7 @@ fn paint_with_offset(
                 p.circle_filled(pos2(c.x + kx, c.y + dy), s * 0.25, color);
             }
         }
-        Icon::Widget => {
+        Icon::TrayGrid => {
             let r1 = Rect::from_min_max(pos2(c.x - s * 0.68, c.y - s * 0.68), pos2(c.x - s * 0.12, c.y + s * 0.04));
             let r2 = Rect::from_min_max(pos2(c.x + s * 0.12, c.y - s * 0.68), pos2(c.x + s * 0.68, c.y - s * 0.16));
             let r3 = Rect::from_min_max(pos2(c.x + s * 0.12, c.y + s * 0.08), pos2(c.x + s * 0.68, c.y + s * 0.68));
@@ -433,6 +441,59 @@ fn paint_with_offset(
             }
             p.add(Shape::line(arc, st));
             p.line_segment([pos2(c.x, c.y + s * 0.16), pos2(c.x + s * 0.38, c.y - s * 0.30)], st);
+        }
+        Icon::AutoSelect => {
+            // Crisp four-point spark/auto icon for Balancer profiles (replaces raw "AQ")
+            let mut pts = Vec::with_capacity(8);
+            for i in 0..8 {
+                let r = if i % 2 == 0 { s * 0.72 } else { s * 0.24 };
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_4;
+                pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Eye => {
+            let mut top = Vec::with_capacity(12);
+            let mut bot = Vec::with_capacity(12);
+            for i in 0..=10 {
+                let t = -1.0 + 2.0 * (i as f32 / 10.0);
+                let x = c.x + t * s * 0.74;
+                let dy = (1.0 - t * t) * s * 0.44;
+                top.push(pos2(x, c.y - dy));
+                bot.push(pos2(x, c.y + dy));
+            }
+            p.add(Shape::line(top, st));
+            p.add(Shape::line(bot, st));
+            p.circle_filled(c, s * 0.22, color);
+        }
+        Icon::Palette => {
+            p.circle_stroke(c, s * 0.68, st);
+            for (dx, dy) in [(-0.28, -0.22), (0.20, -0.26), (0.30, 0.16), (-0.18, 0.28)] {
+                p.circle_filled(pos2(c.x + dx * s, c.y + dy * s), s * 0.14, color);
+            }
+        }
+        Icon::WinMin => {
+            p.line_segment([pos2(c.x - s * 0.56, c.y), pos2(c.x + s * 0.56, c.y)], Stroke::new(1.3, color));
+        }
+        Icon::WinMax => {
+            let r = Rect::from_center_size(c, vec2(s * 1.05, s * 1.05));
+            p.rect_stroke(r, 1.5, Stroke::new(1.25, color), StrokeKind::Middle);
+        }
+        Icon::WinRestore => {
+            let back = Rect::from_center_size(c + vec2(s * 0.14, -s * 0.14), vec2(s * 0.85, s * 0.85));
+            let front = Rect::from_center_size(c + vec2(-s * 0.14, s * 0.14), vec2(s * 0.85, s * 0.85));
+            p.rect_stroke(back, 1.2, Stroke::new(1.15, color), StrokeKind::Middle);
+            p.rect_stroke(front, 1.2, Stroke::new(1.25, color), StrokeKind::Middle);
+        }
+        Icon::DownloadFile => {
+            p.line_segment([pos2(c.x, c.y - s * 0.62), pos2(c.x, c.y + s * 0.22)], st);
+            p.add(Shape::line(vec![pos2(c.x - s * 0.34, c.y - s * 0.08), pos2(c.x, c.y + s * 0.26), pos2(c.x + s * 0.34, c.y - s * 0.08)], st));
+            p.line_segment([pos2(c.x - s * 0.58, c.y + s * 0.58), pos2(c.x + s * 0.58, c.y + s * 0.58)], st);
+        }
+        Icon::UploadFile => {
+            p.line_segment([pos2(c.x, c.y + s * 0.28), pos2(c.x, c.y - s * 0.58)], st);
+            p.add(Shape::line(vec![pos2(c.x - s * 0.34, c.y - s * 0.24), pos2(c.x, c.y - s * 0.58), pos2(c.x + s * 0.34, c.y - s * 0.24)], st));
+            p.line_segment([pos2(c.x - s * 0.58, c.y + s * 0.58), pos2(c.x + s * 0.58, c.y + s * 0.58)], st);
         }
     }
 }

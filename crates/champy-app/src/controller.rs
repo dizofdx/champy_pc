@@ -4,10 +4,10 @@ use champy_core::auto_switch::{
 use champy_core::ipc::{ServiceRequest, ServiceResponse, DEFAULT_SERVICE_NAME, DEFAULT_SERVICE_PIPE};
 use champy_core::link_utils::{now_millis, redact_config_json, redact_url};
 use champy_core::model::{
-    AppSettings, DailyTrafficBucket, LossSample, Profile, RecoveryState, Subscription,
-    TrafficSample, TunnelMode, TunnelState, UiLanguage, WidgetTelemetry, BULK_PING_CONCURRENCY,
+    AppSettings, DailyTrafficBucket, ExitIpInfo, LossSample, Profile, RecoveryState, Subscription,
+    TrafficSample, TunnelMode, TunnelState, TunnelTelemetry, UiLanguage, BULK_PING_CONCURRENCY,
     CONNECT_PING_DELAY_MS, PING_FAILED, PING_MEASURING, REGULAR_PING_CONCURRENCY,
-    STANDALONE_SUBSCRIPTION_ID, WIDGET_SPEED_INTERVAL_MS,
+    SPEED_POLL_INTERVAL_MS, STANDALONE_SUBSCRIPTION_ID,
 };
 use champy_core::parsers::subscription::{
     decode_body, is_nested_subscription_url, parse as parse_subscription_body,
@@ -25,10 +25,13 @@ use champy_win::accent::{is_windows_dark_mode, read_windows_accent_rgb};
 use champy_win::autostart::set_autostart;
 use champy_win::device_identity::read_device_identity;
 use champy_win::dpapi::{protect_string, unprotect_string};
-use champy_win::elevation::{launch_elevated_hidden, query_service_state, ServiceInstallState};
+use champy_win::elevation::{
+    launch_elevated_hidden, launch_elevated_hidden_with_handle, query_service_state,
+    ServiceInstallState,
+};
 use champy_win::hash::verify_runtime_assets;
 use champy_win::network::list_adapters;
-use champy_win::pipe::{current_user_sid, send_request};
+use champy_win::pipe::{current_user_sid, send_request, send_request_with_retry};
 use champy_win::process::XrayProcess;
 use champy_win::proxy::{capture_wininet_snapshot, enable_system_proxy, restore_wininet_snapshot};
 use champy_win::recovery::is_ipv6_disabled_in_registry;
@@ -58,7 +61,8 @@ pub enum BackendCmd {
     PingActive,
     PingSingle(String),
     PingAllVisible(Vec<String>),
-    SetUiVisibility { main_visible: bool, widget_visible: bool },
+    SetUiVisibility { main_visible: bool },
+    FetchExitIp,
     InstallService,
     UninstallService,
     Shutdown,
@@ -71,7 +75,7 @@ pub struct SharedState {
     pub active_mode: Option<TunnelMode>,
     pub active_profile_id: Option<String>,
     pub connected_at_ms: Option<i64>,
-    pub telemetry: WidgetTelemetry,
+    pub telemetry: TunnelTelemetry,
     pub subscriptions: Vec<Subscription>,
     pub profiles: Vec<Profile>,
     pub logs: Vec<String>,
@@ -95,6 +99,10 @@ pub struct SharedState {
     pub traffic_history: Vec<TrafficSample>,
     pub loss_history: Vec<LossSample>,
     pub xray_version: String,
+    pub exit_ip: Option<ExitIpInfo>,
+    pub exit_ip_loading: bool,
+    pub exit_ip_error: Option<String>,
+    pub active_tunnel_settings_dirty: bool,
     #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
@@ -104,16 +112,33 @@ pub struct BackendHandle {
     pub shared: Arc<Mutex<SharedState>>,
 }
 
+/// Resolves the user data directory:
+/// - Portable mode: if a `portable` marker file exists next to `champy.exe`, stores all state in `<exe_dir>\data`.
+/// - Installed mode: stores state in `%LOCALAPPDATA%\dizofdx\champy_pc\data`.
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("portable").exists() {
+                let portable_data = exe_dir.join("data");
+                let _ = std::fs::create_dir_all(&portable_data);
+                return portable_data;
+            }
+        }
+    }
+    let dirs = directories::ProjectDirs::from("com", "dizofdx", "champy_pc")
+        .expect("resolve app data directory");
+    let data_dir = dirs.data_local_dir().to_path_buf();
+    let _ = std::fs::create_dir_all(&data_dir);
+    data_dir
+}
+
 impl BackendHandle {
     pub fn send(&self, cmd: BackendCmd) {
         let _ = self.tx.send(cmd);
     }
 
     pub fn spawn(ctx: egui::Context) -> Self {
-        let dirs = directories::ProjectDirs::from("com", "dizofdx", "champy_pc")
-            .expect("resolve app data directory");
-        let data_dir = dirs.data_local_dir().to_path_buf();
-        let _ = std::fs::create_dir_all(&data_dir);
+        let data_dir = resolve_data_dir();
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -184,6 +209,10 @@ impl BackendHandle {
             traffic_history: Vec::new(),
             loss_history: Vec::new(),
             xray_version,
+            exit_ip: None,
+            exit_ip_loading: false,
+            exit_ip_error: None,
+            active_tunnel_settings_dirty: false,
             data_dir: data_dir.clone(),
         }));
 
@@ -205,6 +234,7 @@ struct ActiveSession {
     mode: TunnelMode,
     profile_id: String,
     http_port: u16,
+    socks_port: u16,
     api_port: u16,
     local_xray: Option<XrayProcess>,
     pipe_name: Option<String>,
@@ -256,17 +286,12 @@ async fn worker_loop(
     let mut speed_tracker = SpeedTracker::default();
     let mut active: Option<ActiveSession> = None;
     let mut main_visible = true;
-    let mut widget_visible = shared
-        .lock()
-        .map(|s| s.settings.connection.mini_widget_enabled)
-        .unwrap_or(false);
 
     let mut debouncer = AutoSwitchDebouncer::default();
-    let mut stats_tick = tokio::time::interval(Duration::from_millis(WIDGET_SPEED_INTERVAL_MS));
+    let mut stats_tick = tokio::time::interval(Duration::from_millis(SPEED_POLL_INTERVAL_MS));
     let mut loss_tick = tokio::time::interval(Duration::from_secs(15));
     let mut net_tick = tokio::time::interval(Duration::from_millis(1_000));
     let mut ui_tick = tokio::time::interval(Duration::from_millis(500));
-    let mut hidden_stride: u32 = 0;
     let mut last_daily_flush_ms: i64 = now_millis();
     let mut daily_dirty = false;
     let mut traffic_buf: VecDeque<TrafficSample> = VecDeque::with_capacity(420);
@@ -286,14 +311,21 @@ async fn worker_loop(
                         stop_active(&paths, &mut active, &mut speed_tracker, &shared, &push_log);
                         break;
                     }
-                    BackendCmd::SetUiVisibility { main_visible: mv, widget_visible: wv } => {
+                    BackendCmd::SetUiVisibility { main_visible: mv } => {
                         main_visible = mv;
-                        widget_visible = wv;
                     }
                     BackendCmd::SaveSettings(mut new_settings) => {
-                        let autostart_changed = {
-                            let old = shared.lock().map(|s| s.settings.connection.autostart_windows).unwrap_or(false);
-                            old != new_settings.connection.autostart_windows
+                        let (autostart_changed, routing_dirty) = {
+                            let old = shared.lock().map(|s| s.settings.connection.clone()).ok();
+                            let a = old.as_ref().is_some_and(|c| c.autostart_windows != new_settings.connection.autostart_windows);
+                            let r = active.is_some()
+                                && old.as_ref().is_some_and(|c| {
+                                    c.routing_mode != new_settings.connection.routing_mode
+                                        || c.bypass_lan != new_settings.connection.bypass_lan
+                                        || c.block_udp_443 != new_settings.connection.block_udp_443
+                                        || c.tun_ipv6 != new_settings.connection.tun_ipv6
+                                });
+                            (a, r)
                         };
                         if autostart_changed {
                             if let Ok(exe) = std::env::current_exe() {
@@ -314,6 +346,9 @@ async fn worker_loop(
                         let _ = paths.save_settings(&new_settings);
                         if let Ok(mut s) = shared.lock() {
                             s.settings = new_settings;
+                            if routing_dirty {
+                                s.active_tunnel_settings_dirty = true;
+                            }
                         }
                         ctx.request_repaint();
                     }
@@ -608,6 +643,43 @@ async fn worker_loop(
                             ctx.request_repaint();
                         }
                     }
+                    BackendCmd::FetchExitIp => {
+                        let Some(sess) = &active else {
+                            if let Ok(mut s) = shared.lock() {
+                                s.exit_ip = None;
+                                s.exit_ip_loading = false;
+                                s.exit_ip_error = Some("Туннель не подключён".to_string());
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        };
+                        let socks_port = sess.socks_port;
+                        let shared_ip = shared.clone();
+                        let ctx_ip = ctx.clone();
+                        if let Ok(mut s) = shared.lock() {
+                            s.exit_ip_loading = true;
+                            s.exit_ip_error = None;
+                        }
+                        ctx.request_repaint();
+                        tokio::spawn(async move {
+                            let res = fetch_exit_ip_via_socks(socks_port).await;
+                            if let Ok(mut s) = shared_ip.lock() {
+                                s.exit_ip_loading = false;
+                                if s.tunnel_state == TunnelState::Up {
+                                    match res {
+                                        Ok(info) => {
+                                            s.exit_ip = Some(info);
+                                            s.exit_ip_error = None;
+                                        }
+                                        Err(e) => {
+                                            s.exit_ip_error = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            ctx_ip.request_repaint();
+                        });
+                    }
                     BackendCmd::InstallService => {
                         let svc_exe = paths.asset_dir.join("champy-service.exe");
                         let sid = current_user_sid().unwrap_or_default();
@@ -643,17 +715,8 @@ async fn worker_loop(
                 }
             }
             _ = stats_tick.tick() => {
-                // Poll every tick when visible, or slower stride (every 4th tick ~10s) when hidden
-                // so the 15-minute traffic chart and weekly bars stay warm across trips away.
-                let visible = main_visible || widget_visible;
-                let should_poll = if visible {
-                    hidden_stride = 0;
-                    true
-                } else {
-                    hidden_stride = hidden_stride.wrapping_add(1);
-                    hidden_stride % 4 == 0
-                };
-                if should_poll {
+                // Poll Xray StatsService only while the main window is visible.
+                if main_visible {
                     if let Some(sess) = &active {
                         if let Some(client) = &stats_client {
                             if let Ok(counters) = client.query_outbound_traffic(sess.api_port, PROXY_TAG).await {
@@ -667,9 +730,7 @@ async fn worker_loop(
                                 let today = local_epoch_day();
                                 if let Ok(mut s) = shared.lock() {
                                     s.telemetry.patch_speed(down_bps, up_bps, now);
-                                    if visible {
-                                        let _ = paths.save_telemetry(&s.telemetry);
-                                    }
+                                    let _ = paths.save_telemetry(&s.telemetry);
                                     s.traffic_history = traffic_buf.iter().copied().collect();
                                     if d_down > 0 || d_up > 0 {
                                         add_daily_bucket(&mut s.daily_traffic, today, d_down, d_up);
@@ -681,32 +742,30 @@ async fn worker_loop(
                                         daily_dirty = false;
                                     }
                                 }
-                                if visible {
-                                    ctx.request_repaint();
-                                }
+                                ctx.request_repaint();
                             }
                         }
                     }
                 }
             }
             _ = loss_tick.tick() => {
-                if let Some(sess) = &active {
-                    let http_port = sess.http_port;
-                    let test_url = shared.lock().map(|s| s.settings.connection.delay_test_url.clone()).unwrap_or_default();
-                    let ms = measure_delay_via_http_proxy(http_port, &test_url, Duration::from_secs(4)).await;
-                    let now = now_millis();
-                    let cutoff = now - 15 * 60_000;
-                    loss_buf.push_back(LossSample { ts_ms: now, lost: ms.is_none() });
-                    while loss_buf.front().is_some_and(|s| s.ts_ms < cutoff) {
-                        loss_buf.pop_front();
-                    }
-                    if let Ok(mut s) = shared.lock() {
-                        s.loss_history = loss_buf.iter().copied().collect();
-                        if ms.is_some() {
-                            s.telemetry.patch_ping(ms, now);
+                if main_visible {
+                    if let Some(sess) = &active {
+                        let http_port = sess.http_port;
+                        let test_url = shared.lock().map(|s| s.settings.connection.delay_test_url.clone()).unwrap_or_default();
+                        let ms = measure_delay_via_http_proxy(http_port, &test_url, Duration::from_secs(4)).await;
+                        let now = now_millis();
+                        let cutoff = now - 15 * 60_000;
+                        loss_buf.push_back(LossSample { ts_ms: now, lost: ms.is_none() });
+                        while loss_buf.front().is_some_and(|s| s.ts_ms < cutoff) {
+                            loss_buf.pop_front();
                         }
-                    }
-                    if main_visible || widget_visible {
+                        if let Ok(mut s) = shared.lock() {
+                            s.loss_history = loss_buf.iter().copied().collect();
+                            if ms.is_some() {
+                                s.telemetry.patch_ping(ms, now);
+                            }
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -873,6 +932,7 @@ async fn start_active(
                     mode: TunnelMode::SystemProxy,
                     profile_id: profile.id,
                     http_port,
+                    socks_port,
                     api_port,
                     local_xray: Some(proc),
                     pipe_name: None,
@@ -899,22 +959,54 @@ async fn start_active(
             let pipe = format!(r"\\.\pipe\champy_pc_helper_{}", uuid::Uuid::new_v4().simple());
             let sid = current_user_sid().unwrap_or_default();
             let pid = std::process::id();
-            let args = format!("--helper --pipe {pipe} --user-sid {sid} --client-pid {pid}");
-            if let Err(e) = launch_elevated_hidden(&helper_exe, &args) {
-                set_down_error(shared, e);
-                return;
-            }
-            // Wait up to 6s for elevated helper pipe to become ready
-            let mut ready = false;
-            for _ in 0..30 {
-                if matches!(send_request(&pipe, &ServiceRequest::Ping), Ok(ServiceResponse::Ok { .. })) {
-                    ready = true;
-                    break;
+            let args = if sid.trim().is_empty() {
+                format!("--helper --pipe {pipe} --client-pid {pid}")
+            } else {
+                format!("--helper --pipe {pipe} --user-sid {} --client-pid {pid}", sid.trim())
+            };
+            push_log(format!("[tun] Launching elevated helper for {pipe}"));
+            let helper_proc = match launch_elevated_hidden_with_handle(&helper_exe, &args) {
+                Ok(h) => h,
+                Err(e) => {
+                    push_log(format!("[tun/err] {e}"));
+                    set_down_error(shared, e);
+                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            // Wait up to 20s (150ms steps) for the elevated helper pipe to become ready.
+            let mut ready = false;
+            let mut last_err = String::new();
+            for _ in 0..133 {
+                if helper_proc.has_exited() {
+                    set_down_error(
+                        shared,
+                        "Helper завершился до создания Named Pipe (см. C:\\ProgramData\\champy_pc\\helper.log)".to_string(),
+                    );
+                    return;
+                }
+                match send_request_with_retry(&pipe, &ServiceRequest::Ping, Duration::ZERO) {
+                    Ok(ServiceResponse::Ok { .. }) => {
+                        ready = true;
+                        break;
+                    }
+                    Ok(ServiceResponse::Error { message }) => {
+                        last_err = message;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
             if !ready {
-                set_down_error(shared, "Helper не ответил по Named Pipe за 6 с".to_string());
+                push_log(format!("[tun/err] Helper pipe timeout: {last_err}"));
+                set_down_error(
+                    shared,
+                    format!(
+                        "Helper не ответил по Named Pipe за 20 с ({last_err}). См. C:\\ProgramData\\champy_pc\\helper.log"
+                    ),
+                );
                 return;
             }
             (pipe, true)
@@ -934,6 +1026,7 @@ async fn start_active(
                     mode: TunnelMode::Tun,
                     profile_id: profile.id,
                     http_port,
+                    socks_port,
                     api_port,
                     local_xray: None,
                     pipe_name: Some(pipe_name),
@@ -942,10 +1035,18 @@ async fn start_active(
                 push_log(format!("[tun] {message}"));
             }
             Ok(ServiceResponse::Error { message }) => {
+                if is_c3 {
+                    let _ = send_request(&pipe_name, &ServiceRequest::Shutdown);
+                }
+                push_log(format!("[tun/err] {message}"));
                 set_down_error(shared, message);
                 return;
             }
             Err(e) => {
+                if is_c3 {
+                    let _ = send_request(&pipe_name, &ServiceRequest::Shutdown);
+                }
+                push_log(format!("[tun/err] IPC error: {e}"));
                 set_down_error(shared, format!("IPC error: {e}"));
                 return;
             }
@@ -958,6 +1059,9 @@ async fn start_active(
         s.active_mode = active.as_ref().map(|a| a.mode);
         s.active_profile_id = active.as_ref().map(|a| a.profile_id.clone());
         s.connected_at_ms = Some(now_millis());
+        s.active_tunnel_settings_dirty = false;
+        s.exit_ip = None;
+        s.exit_ip_error = None;
         s.telemetry.patch_ping(Some(PING_MEASURING), now_millis());
     }
 
@@ -1021,6 +1125,10 @@ fn stop_active(
         s.active_mode = None;
         s.active_profile_id = None;
         s.connected_at_ms = None;
+        s.active_tunnel_settings_dirty = false;
+        s.exit_ip = None;
+        s.exit_ip_loading = false;
+        s.exit_ip_error = None;
         s.telemetry.reset(now_millis());
         let _ = paths.save_telemetry(&s.telemetry);
     }
@@ -1078,6 +1186,49 @@ fn patch_telemetry_ping(paths: &AppPaths, shared: &Arc<Mutex<SharedState>>, ping
         s.telemetry.patch_ping(ping, now_millis());
         let _ = paths.save_telemetry(&s.telemetry);
     }
+}
+
+async fn fetch_exit_ip_via_socks(socks_port: u16) -> Result<ExitIpInfo, String> {
+    // Strictly route through active loopback SOCKS5h proxy (remote DNS, zero direct fallback!).
+    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}"))
+        .map_err(|e| format!("SOCKS5 proxy error: {e}"))?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get("https://ipwho.is/")
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось определить Exit IP: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Exit IP HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Не удалось прочитать ответ Exit IP: {e}"))?;
+    if body.len() > 32 * 1024 {
+        return Err("Ответ Exit IP превышает лимит размера".to_string());
+    }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Некорректный ответ Exit IP: {e}"))?;
+    if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        return Err("Сервис Exit IP вернул ошибку".to_string());
+    }
+    let ip = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "IP отсутствует в ответе".to_string())?
+        .to_string();
+    Ok(ExitIpInfo {
+        ip,
+        country_code: v.get("country_code").and_then(|x| x.as_str()).map(str::to_string),
+        country: v.get("country").and_then(|x| x.as_str()).map(str::to_string),
+        city: v.get("city").and_then(|x| x.as_str()).map(str::to_string),
+        fetched_at_ms: now_millis(),
+    })
 }
 
 fn reload_db_into_shared(repo: &Repository, shared: &Arc<Mutex<SharedState>>) {

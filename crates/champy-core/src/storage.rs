@@ -1,6 +1,6 @@
 use crate::model::{
     AppSettings, DailyTrafficBucket, Profile, ProfileType, RecoveryState, ServersSort,
-    Subscription, WidgetTelemetry, STANDALONE_SUBSCRIPTION_ID,
+    Subscription, TunnelTelemetry, STANDALONE_SUBSCRIPTION_ID,
 };
 use chrono::Datelike;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -105,11 +105,11 @@ impl AppPaths {
         write_atomic_json(&self.settings_path, s)
     }
 
-    pub fn load_telemetry(&self) -> WidgetTelemetry {
+    pub fn load_telemetry(&self) -> TunnelTelemetry {
         read_json_or_default(&self.telemetry_path)
     }
 
-    pub fn save_telemetry(&self, t: &WidgetTelemetry) -> Result<(), String> {
+    pub fn save_telemetry(&self, t: &TunnelTelemetry) -> Result<(), String> {
         write_atomic_json(&self.telemetry_path, t)
     }
 
@@ -501,5 +501,20 @@ mod tests {
         assert_eq!(merged.len(), 1);
         let unmerged = filter_and_sort_profiles(&[p1, p2], true, true, None, ServersSort::Order);
         assert_eq!(unmerged.len(), 2);
+    }
+
+    #[test]
+    fn legacy_mini_widget_fields_deserialize_cleanly() {
+        let raw = r#"{
+            "connection": {
+                "tunnel_mode": "tun",
+                "mini_widget_enabled": true,
+                "mini_widget_pos": [120.0, 240.0],
+                "http_port": 10819
+            }
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(raw).expect("unknown legacy fields must not fail");
+        assert_eq!(parsed.connection.http_port, 10819);
+        assert_eq!(parsed.connection.tunnel_mode, crate::model::TunnelMode::Tun);
     }
 }

@@ -3,7 +3,11 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     SDDL_REVISION_1,
@@ -16,7 +20,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -55,26 +60,42 @@ pub fn current_user_sid() -> Result<String, String> {
 }
 
 /// Creates a Named Pipe server restricted via SDDL DACL strictly to:
-/// `SYSTEM` (`SY`), `Administrators` (`BA`), and optional specific interactive user SID.
+/// `SYSTEM` (`SY`), `Administrators` (`BA`), and optional specific interactive user SID,
+/// with Medium Mandatory Integrity Label (`ME`) so a non-elevated Medium-integrity UI
+/// process can open and write to the elevated helper/service pipe.
 /// Always passes `PIPE_REJECT_REMOTE_CLIENTS`.
 pub fn create_secure_pipe(pipe_name: &str, allowed_user_sid: Option<&str>) -> Result<HANDLE, String> {
-    let sddl = match allowed_user_sid {
+    let base_dacl = match allowed_user_sid {
         Some(sid) if !sid.trim().is_empty() && sid.starts_with("S-1-") => {
-            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})")
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})", sid.trim())
         }
         _ => "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string(),
     };
+    let sddl_with_ml = format!("{base_dacl}S:(ML;;NW;;;ME)");
+
     unsafe {
-        let wsddl = wide(&sddl);
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        let wsddl = wide(&sddl_with_ml);
+        let ok_ml = ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wsddl.as_ptr(),
             SDDL_REVISION_1,
             &mut sd,
             std::ptr::null_mut(),
-        ) == 0
-        {
-            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
+        );
+        if ok_ml == 0 {
+            let wsddl_fallback = wide(&base_dacl);
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wsddl_fallback.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (err={err})"
+                ));
+            }
         }
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -86,15 +107,16 @@ pub fn create_secure_pipe(pipe_name: &str, allowed_user_sid: Option<&str>) -> Re
             wname.as_ptr(),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
             64 * 1024,
             0,
             &sa,
         );
+        let create_err = GetLastError();
         LocalFree(sd.cast());
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err("CreateNamedPipeW failed".to_string());
+            return Err(format!("CreateNamedPipeW failed (err={create_err})"));
         }
         Ok(handle)
     }
@@ -149,12 +171,45 @@ pub fn write_line_to_pipe(handle: HANDLE, line: &str) -> Result<(), String> {
 }
 
 /// Sends a single RPC request over Named Pipe and reads one JSON-line response.
+/// Retries briefly on transient `ERROR_PIPE_BUSY` (231) and `ERROR_FILE_NOT_FOUND` (2)
+/// so concurrent `GetLogs` / `StartTun` / `StopTun` calls never fail spuriously.
 pub fn send_request(pipe_name: &str, req: &ServiceRequest) -> Result<ServiceResponse, String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name)
-        .map_err(|e| format!("Open pipe failed: {e}"))?;
+    send_request_with_retry(pipe_name, req, Duration::from_millis(2_000))
+}
+
+/// Same as `send_request`, but lets callers specify the retry window for transient
+/// `ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_BUSY` errors (e.g., `Duration::ZERO` while polling
+/// helper startup so early helper exits are detected immediately).
+pub fn send_request_with_retry(
+    pipe_name: &str,
+    req: &ServiceRequest,
+    retry_window: Duration,
+) -> Result<ServiceResponse, String> {
+    let wname = wide(pipe_name);
+    let deadline = Instant::now() + retry_window;
+    let mut file = loop {
+        match OpenOptions::new().read(true).write(true).open(pipe_name) {
+            Ok(f) => break f,
+            Err(e) => {
+                let code = e.raw_os_error().map(|c| c as u32);
+                if retry_window.is_zero() || Instant::now() >= deadline {
+                    return Err(format!("Open pipe failed: {e}"));
+                }
+                match code {
+                    Some(ERROR_PIPE_BUSY) => {
+                        unsafe {
+                            let _ = WaitNamedPipeW(wname.as_ptr(), 500);
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Some(ERROR_FILE_NOT_FOUND) => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    _ => return Err(format!("Open pipe failed: {e}")),
+                }
+            }
+        }
+    };
     let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     line.push('\n');
     file.write_all(line.as_bytes())

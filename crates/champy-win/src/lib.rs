@@ -10,6 +10,8 @@ pub mod dpapi;
 pub mod elevation;
 pub mod hash;
 #[cfg(windows)]
+pub mod mp4_decoder;
+#[cfg(windows)]
 pub mod network;
 #[cfg(windows)]
 pub mod pipe;
@@ -21,3 +23,5 @@ pub mod proxy;
 pub mod recovery;
 #[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod window;

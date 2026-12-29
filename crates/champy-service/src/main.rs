@@ -35,7 +35,11 @@ use windows_service::{
 };
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
 #[cfg(windows)]
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
 #[cfg(windows)]
@@ -100,6 +104,22 @@ fn exe_dir() -> PathBuf {
 fn service_data_dir() -> PathBuf {
     let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
     PathBuf::from(base).join("champy_pc")
+}
+
+/// Appends diagnostic helper/service events (strictly without URLs, HWIDs, tokens, or config JSON).
+#[cfg(windows)]
+fn helper_log(msg: &str) {
+    use std::io::Write;
+    let dir = service_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("helper.log");
+    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::remove_file(&log_path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = champy_core::link_utils::now_millis();
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
 }
 
 #[cfg(windows)]
@@ -270,20 +290,28 @@ impl TunState {
     fn start_tun(&mut self, config_json: &str, api_port: u16) -> ServiceResponse {
         // Strict privilege boundary validation before spawning xray.exe
         if let Err(e) = validate_tun_config_json(config_json, api_port, &self.asset_dir) {
+            helper_log(&format!("start_tun rejected config: {e}"));
             return ServiceResponse::Error {
                 message: format!("Config rejected: {e}"),
             };
         }
         if let Err(e) = verify_runtime_assets(&self.asset_dir) {
+            helper_log(&format!("start_tun asset verification failed: {e}"));
             return ServiceResponse::Error {
                 message: format!("Asset integrity check failed: {e}"),
             };
         }
         let xray_exe = self.asset_dir.join("xray.exe");
+        let wintun_dll = self.asset_dir.join("wintun.dll");
         if !xray_exe.exists() {
-            return ServiceResponse::Error {
-                message: format!("xray.exe not found in {}", self.asset_dir.display()),
-            };
+            let msg = format!("xray.exe not found in {}", self.asset_dir.display());
+            helper_log(&msg);
+            return ServiceResponse::Error { message: msg };
+        }
+        if !wintun_dll.exists() {
+            let msg = format!("wintun.dll not found in {}", self.asset_dir.display());
+            helper_log(&msg);
+            return ServiceResponse::Error { message: msg };
         }
 
         self.stop_tun();
@@ -302,11 +330,13 @@ impl TunState {
             ..RecoveryState::default()
         };
         if let Err(e) = write_atomic_json(&self.recovery_path, &rec) {
+            helper_log(&format!("start_tun failed to persist recovery state: {e}"));
             return ServiceResponse::Error {
                 message: format!("Failed to persist recovery state: {e}"),
             };
         }
         if let Err(e) = std::fs::write(&self.runtime_config_path, config_json) {
+            helper_log(&format!("start_tun failed to write runtime config: {e}"));
             return ServiceResponse::Error {
                 message: format!("Failed to write runtime config: {e}"),
             };
@@ -325,11 +355,13 @@ impl TunState {
                 rec2.active_pid = Some(pid);
                 let _ = write_atomic_json(&self.recovery_path, &rec2);
                 self.xray = Some(proc);
+                helper_log(&format!("start_tun ok (xray pid={pid}, api_port={api_port})"));
                 ServiceResponse::Ok {
                     message: format!("TUN started (pid={pid})"),
                 }
             }
             Err(e) => {
+                helper_log(&format!("start_tun xray spawn error: {e}"));
                 self.recover_if_dirty();
                 ServiceResponse::Error { message: e }
             }
@@ -338,6 +370,7 @@ impl TunState {
 
     fn stop_tun(&mut self) {
         if let Some(mut proc) = self.xray.take() {
+            helper_log(&format!("stop_tun graceful (xray pid={})", proc.pid()));
             proc.stop_graceful(Duration::from_millis(3_000));
         }
         let _ = std::fs::remove_file(&self.runtime_config_path);
@@ -517,6 +550,12 @@ fn run_server_loop(
     stop_flag: Option<Arc<Mutex<bool>>>,
 ) {
     let state = Arc::new(Mutex::new(TunState::new()));
+    helper_log(&format!(
+        "server starting pipe={pipe_name} has_sid={} watch_pid={:?} asset_dir={}",
+        allowed_user_sid.is_some_and(|s| !s.trim().is_empty()),
+        watch_client_pid,
+        exe_dir().display()
+    ));
 
     // Watchdog for C3 on-demand helper: if the UI process exits/crashes, gracefully stop Xray & restore WeakHostSend.
     if let Some(pid) = watch_client_pid {
@@ -525,6 +564,7 @@ fn run_server_loop(
             let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if !h.is_null() {
                 if WaitForSingleObject(h, u32::MAX) == WAIT_OBJECT_0 {
+                    helper_log("parent UI process exited; stopping TUN cleanly");
                     if let Ok(mut st) = state_w.lock() {
                         st.stop_tun();
                     }
@@ -535,6 +575,27 @@ fn run_server_loop(
         });
     }
 
+    // Keep ONE Named Pipe handle open across requests (DisconnectNamedPipe + ConnectNamedPipe)
+    // so the pipe never disappears from `\\.\pipe\...` between `Ping` and `StartTun`.
+    let pipe = loop {
+        if stop_flag
+            .as_ref()
+            .is_some_and(|f| f.lock().is_ok_and(|g| *g))
+        {
+            return;
+        }
+        match create_secure_pipe(pipe_name, allowed_user_sid) {
+            Ok(h) => {
+                helper_log(&format!("pipe created ok: {pipe_name}"));
+                break h;
+            }
+            Err(e) => {
+                helper_log(&format!("create_secure_pipe error: {e}"));
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    };
+
     loop {
         if stop_flag
             .as_ref()
@@ -542,42 +603,59 @@ fn run_server_loop(
         {
             break;
         }
-        let Ok(pipe) = create_secure_pipe(pipe_name, allowed_user_sid) else {
-            std::thread::sleep(Duration::from_millis(250));
-            continue;
-        };
-        unsafe {
-            let _ = ConnectNamedPipe(pipe, std::ptr::null_mut());
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        if connected == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_PIPE_CONNECTED {
+                helper_log(&format!("ConnectNamedPipe error={err}"));
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
         }
         let mut should_exit = false;
-        if let Ok(Some(line)) = read_line_from_pipe(pipe) {
-            let resp = match serde_json::from_str::<ServiceRequest>(&line) {
-                Ok(req) => {
-                    let mut st = match state.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    let (r, exit_now) = st.handle_request(req);
-                    should_exit = exit_now;
-                    r
+        match read_line_from_pipe(pipe) {
+            Ok(Some(line)) => {
+                let resp = match serde_json::from_str::<ServiceRequest>(&line) {
+                    Ok(req) => {
+                        let mut st = match state.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        let (r, exit_now) = st.handle_request(req);
+                        should_exit = exit_now;
+                        r
+                    }
+                    Err(e) => ServiceResponse::Error {
+                        message: format!("Invalid request: {e}"),
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    if let Err(e) = write_line_to_pipe(pipe, &json) {
+                        helper_log(&format!("write_line_to_pipe error: {e}"));
+                    }
+                    unsafe {
+                        let _ = FlushFileBuffers(pipe);
+                    }
                 }
-                Err(e) => ServiceResponse::Error {
-                    message: format!("Invalid request: {e}"),
-                },
-            };
-            if let Ok(json) = serde_json::to_string(&resp) {
-                let _ = write_line_to_pipe(pipe, &json);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                helper_log(&format!("read_line_from_pipe error: {e}"));
             }
         }
         unsafe {
             DisconnectNamedPipe(pipe);
-            CloseHandle(pipe);
         }
         if should_exit {
+            helper_log("server shutting down on Shutdown RPC");
             break;
         }
+    }
+    unsafe {
+        CloseHandle(pipe);
     }
     if let Ok(mut st) = state.lock() {
         st.stop_tun();
     }
+    helper_log("server exited cleanly");
 }

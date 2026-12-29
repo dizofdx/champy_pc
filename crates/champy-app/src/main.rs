@@ -3,14 +3,17 @@
 mod controller;
 mod ui;
 
-use champy_core::model::{FontChoice, TunnelMode};
+use champy_core::model::{FontChoice, IconStyle, SurfaceMaterial, ThemeMode, TunnelMode};
+use champy_win::accent::{is_windows_dark_mode, read_windows_accent_rgb};
 use champy_win::single_instance::SingleInstanceGuard;
+use champy_win::window::{apply_system_backdrop, install_snap_subclass, HitTestRegions, NativeBackdrop};
 use controller::BackendHandle;
 use egui::{FontData, FontDefinitions, FontFamily};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{mpsc, Arc, Mutex};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use ui::{ChampyApp, TrayAction};
+use ui::{widgets, ChampyApp, TrayAction};
 
 fn main() -> eframe::Result<()> {
     // Enforce single instance BEFORE creating tray or window (native Win32 Named Mutex).
@@ -40,13 +43,44 @@ fn main() -> eframe::Result<()> {
         });
     }
 
-    let tray_icon = build_tray(tray_tx, ui_ctx_slot.clone());
+    let initial_ui_cfg = {
+        let p = controller::resolve_data_dir().join("settings.json");
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<champy_core::model::AppSettings>(&s).ok())
+            .map(|a| a.ui)
+            .unwrap_or_default()
+    };
+    let initial_transparent = matches!(
+        initial_ui_cfg.surface_material,
+        SurfaceMaterial::WindowsMica | SurfaceMaterial::WindowsAcrylic
+    );
+    let win_dark = is_windows_dark_mode();
+    let initial_dark = match initial_ui_cfg.theme_mode {
+        ThemeMode::System => win_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark | ThemeMode::Amoled => true,
+    };
+    let initial_accent_rgb = read_windows_accent_rgb().unwrap_or([0xC8, 0xDA, 0x9B]);
+    let initial_icon_rgba =
+        widgets::build_app_icon_rgba(initial_ui_cfg.icon_style, false, initial_accent_rgb, 32);
+
+    let tray_icon = build_tray(tray_tx, ui_ctx_slot.clone(), &initial_icon_rgba);
+    let hit_regions = Arc::new(Mutex::new(HitTestRegions::default()));
+    let hit_regions_cc = hit_regions.clone();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("champy_pc")
             .with_inner_size([1080.0, 700.0])
             .with_min_inner_size([880.0, 600.0])
+            .with_decorations(false)
+            .with_transparent(initial_transparent)
+            .with_icon(Arc::new(egui::IconData {
+                rgba: initial_icon_rgba.clone(),
+                width: 32,
+                height: 32,
+            }))
             .with_visible(!start_minimized),
         ..Default::default()
     };
@@ -58,6 +92,28 @@ fn main() -> eframe::Result<()> {
             if let Ok(mut slot) = ui_ctx_slot.lock() {
                 *slot = Some(cc.egui_ctx.clone());
             }
+            let hwnd_raw = cc
+                .window_handle()
+                .ok()
+                .and_then(|wh| match wh.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let snap_installed = if hwnd_raw != 0 {
+                install_snap_subclass(hwnd_raw, hit_regions_cc.clone())
+            } else {
+                false
+            };
+            let initial_backdrop = match initial_ui_cfg.surface_material {
+                SurfaceMaterial::WindowsMica => NativeBackdrop::Mica,
+                SurfaceMaterial::WindowsAcrylic => NativeBackdrop::Acrylic,
+                _ => NativeBackdrop::None,
+            };
+            if hwnd_raw != 0 {
+                let _ = apply_system_backdrop(hwnd_raw, initial_backdrop, initial_dark);
+            }
+
             let backend = BackendHandle::spawn(cc.egui_ctx.clone());
             let initial_font = backend
                 .shared
@@ -71,6 +127,10 @@ fn main() -> eframe::Result<()> {
                 tray_icon,
                 start_minimized,
                 initial_font,
+                hwnd_raw,
+                hit_regions_cc,
+                snap_installed,
+                initial_transparent,
             )))
         }),
     );
@@ -143,13 +203,13 @@ pub fn install_fonts(ctx: &egui::Context, choice: FontChoice) {
 fn build_tray(
     tx: mpsc::Sender<TrayAction>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    icon_rgba: &[u8],
 ) -> Option<TrayIcon> {
     let menu = Menu::new();
     let item_show = MenuItem::new("Показать champy_pc", true, None);
     let item_toggle = MenuItem::new("Подключить / Отключить", true, None);
     let item_proxy = MenuItem::new("Режим: System Proxy", true, None);
     let item_tun = MenuItem::new("Режим: Native TUN", true, None);
-    let item_widget = MenuItem::new("Мини-виджет", true, None);
     let item_quit = MenuItem::new("Выход", true, None);
 
     let _ = menu.append(&item_show);
@@ -157,7 +217,6 @@ fn build_tray(
     let _ = menu.append(&item_toggle);
     let _ = menu.append(&item_proxy);
     let _ = menu.append(&item_tun);
-    let _ = menu.append(&item_widget);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
@@ -165,7 +224,6 @@ fn build_tray(
     let id_toggle = item_toggle.id().clone();
     let id_proxy = item_proxy.id().clone();
     let id_tun = item_tun.id().clone();
-    let id_widget = item_widget.id().clone();
     let id_quit = item_quit.id().clone();
 
     std::thread::spawn(move || {
@@ -178,8 +236,6 @@ fn build_tray(
                 TrayAction::SwitchMode(TunnelMode::SystemProxy)
             } else if event.id == id_tun {
                 TrayAction::SwitchMode(TunnelMode::Tun)
-            } else if event.id == id_widget {
-                TrayAction::ToggleWidget
             } else if event.id == id_quit {
                 TrayAction::Quit
             } else {
@@ -196,7 +252,7 @@ fn build_tray(
         }
     });
 
-    let icon = make_chumpy_icon();
+    let icon = Icon::from_rgba(icon_rgba.to_vec(), 32, 32).expect("tray icon");
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("champy_pc — Xray-core VPN")
@@ -205,33 +261,5 @@ fn build_tray(
         .ok()
 }
 
-fn make_chumpy_icon() -> Icon {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let c = (size as f32 - 1.0) / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - c;
-            let dy = y as f32 - c;
-            // Rotated rounded-diamond silhouette matching Chumpy's olive logo
-            let rx = (dx + dy) * 0.7071;
-            let ry = (dx - dy) * 0.7071;
-            let dist = (rx.abs().powf(3.2) + ry.abs().powf(3.2)).powf(1.0 / 3.2);
-            let idx = ((y * size + x) * 4) as usize;
-            if dist <= 12.6 {
-                // Olive-sage container (#768259) with warm lime inner globe ring (#C8DA9B)
-                rgba[idx] = 0x76;
-                rgba[idx + 1] = 0x82;
-                rgba[idx + 2] = 0x59;
-                rgba[idx + 3] = 255;
-                let gdist = ((dx + 3.0).powi(2) + (dy - 4.0).powi(2)).sqrt();
-                if (6.8..=8.6).contains(&gdist) || (gdist < 8.0 && ((dy - 4.0).abs() < 0.9 || (dx + 3.0).abs() < 0.9)) {
-                    rgba[idx] = 0xD8;
-                    rgba[idx + 1] = 0xE6;
-                    rgba[idx + 2] = 0xA8;
-                }
-            }
-        }
-    }
-    Icon::from_rgba(rgba, size, size).expect("tray icon")
-}
+#[allow(dead_code)]
+fn _keep_icon_style(_: IconStyle) {}

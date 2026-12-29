@@ -38,7 +38,7 @@ pub struct SubscriptionMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct WidgetSubscriptionInfo {
+pub struct SubscriptionInfo {
     pub days_label: Option<String>,
     pub traffic_label: Option<String>,
     /// `None` for unlimited subscriptions (`total_bytes <= 0` and not expired) so UI NEVER shows a fake 100% bar.
@@ -237,7 +237,7 @@ pub fn format_subscription_info(
     expire_epoch_seconds: i64,
     now_epoch_seconds: i64,
     lang: UiLanguage,
-) -> WidgetSubscriptionInfo {
+) -> SubscriptionInfo {
     let used = upload_bytes.max(0).saturating_add(download_bytes.max(0));
     let seconds_left = if expire_epoch_seconds > 0 {
         expire_epoch_seconds.saturating_sub(now_epoch_seconds)
@@ -292,7 +292,7 @@ pub fn format_subscription_info(
         None
     };
 
-    WidgetSubscriptionInfo {
+    SubscriptionInfo {
         days_label,
         traffic_label,
         progress,
