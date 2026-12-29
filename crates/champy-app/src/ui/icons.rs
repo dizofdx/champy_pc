@@ -24,7 +24,6 @@ pub enum Icon {
     Phone,
     Edit,
     Check,
-    ChevronDown,
     Stats,
     Settings,
     Info,
@@ -48,6 +47,68 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let s = rect.width().min(rect.height()) * 0.5;
     let sw = (s * 0.21).clamp(1.4, 2.3);
     let st = Stroke::new(sw, color);
+
+    paint_with_offset(p, c, s, sw, st, icon, color, 0.0);
+}
+
+/// Paints an icon rotated around its center by `angle_rad` (for spinning refresh
+/// and smoothly rotating chevrons on collapsible drawers).
+pub fn paint_rotated(p: &Painter, rect: Rect, icon: Icon, color: Color32, angle_rad: f32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5;
+    let sw = (s * 0.21).clamp(1.4, 2.3);
+    let st = Stroke::new(sw, color);
+    paint_with_offset(p, c, s, sw, st, icon, color, angle_rad);
+}
+
+fn rot_pt(pt: egui::Pos2, c: egui::Pos2, angle: f32) -> egui::Pos2 {
+    if angle.abs() < 0.001 {
+        return pt;
+    }
+    let dx = pt.x - c.x;
+    let dy = pt.y - c.y;
+    let (sn, cs) = angle.sin_cos();
+    pos2(c.x + dx * cs - dy * sn, c.y + dx * sn + dy * cs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_with_offset(
+    p: &Painter,
+    c: egui::Pos2,
+    s: f32,
+    sw: f32,
+    st: Stroke,
+    icon: Icon,
+    color: Color32,
+    angle: f32,
+) {
+    match icon {
+        Icon::Refresh if angle.abs() >= 0.001 => {
+            let r = s * 0.62;
+            let mut arc = Vec::with_capacity(20);
+            let start = -35.0_f32.to_radians() + angle;
+            let end = 260.0_f32.to_radians() + angle;
+            for i in 0..=18 {
+                let a = start + (end - start) * (i as f32 / 18.0);
+                arc.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            p.add(Shape::line(arc, st));
+            let tip = pos2(c.x + r * start.cos(), c.y + r * start.sin());
+            p.line_segment([tip, rot_pt(tip + vec2(-s * 0.34, -s * 0.02), tip, angle)], st);
+            p.line_segment([tip, rot_pt(tip + vec2(s * 0.04, -s * 0.34), tip, angle)], st);
+            return;
+        }
+        Icon::ChevronRight if angle.abs() >= 0.001 => {
+            let pts = vec![
+                rot_pt(pos2(c.x - s * 0.24, c.y - s * 0.50), c, angle),
+                rot_pt(pos2(c.x + s * 0.28, c.y), c, angle),
+                rot_pt(pos2(c.x - s * 0.24, c.y + s * 0.50), c, angle),
+            ];
+            p.add(Shape::line(pts, st));
+            return;
+        }
+        _ => {}
+    }
 
     match icon {
         Icon::Home => {
@@ -267,16 +328,6 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     pos2(c.x - s * 0.56, c.y + s * 0.04),
                     pos2(c.x - s * 0.14, c.y + s * 0.46),
                     pos2(c.x + s * 0.60, c.y - s * 0.42),
-                ],
-                st,
-            ));
-        }
-        Icon::ChevronDown => {
-            p.add(Shape::line(
-                vec![
-                    pos2(c.x - s * 0.48, c.y - s * 0.22),
-                    pos2(c.x, c.y + s * 0.28),
-                    pos2(c.x + s * 0.48, c.y - s * 0.22),
                 ],
                 st,
             ));

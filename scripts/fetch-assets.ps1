@@ -122,7 +122,8 @@ try {
         geosite_sha256   = if (Test-Path (Join-Path $ResolvedOut "geosite.dat")) { Get-Sha256Hex (Join-Path $ResolvedOut "geosite.dat") } else { "" }
     }
     $manifestPath = Join-Path $ResolvedOut "asset-hashes.json"
-    $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
 
     Write-Host "[OK] Runtime assets prepared in $ResolvedOut" -ForegroundColor Green
     Write-Host ($manifest | ConvertTo-Json -Depth 4)

@@ -5,7 +5,7 @@ pub mod theme;
 
 use crate::controller::{BackendCmd, BackendHandle, SharedState};
 use champy_core::auto_switch::PhysicalTransport;
-use champy_core::link_utils::{extract_country_code, now_epoch_seconds, now_millis};
+use champy_core::link_utils::{extract_country_code, now_epoch_seconds, now_millis, strip_flags_from_remarks};
 use champy_core::model::{
     format_rate_bps, ping_tier, Accent, AppSettings, FlagStyle, FontChoice, PingTier,
     ProcessSplitMode, Profile, RoutingMode, ServersSort, SpoofMode, Subscription, ThemeMode,
@@ -76,6 +76,10 @@ pub struct ChampyApp {
     pub backend: BackendHandle,
     pub tab: Tab,
     pub settings_sub: SettingsSubTab,
+    tab_changed_at: f64,
+    settings_sub_changed_at: f64,
+    banner_shown_at: f64,
+    last_banner_key: String,
     pub search_query: String,
     pub search_expanded: bool,
     pub protocol_filter: String,
@@ -124,6 +128,10 @@ impl ChampyApp {
             backend,
             tab: Tab::Home,
             settings_sub: SettingsSubTab::Appearance,
+            tab_changed_at: -10.0,
+            settings_sub_changed_at: -10.0,
+            banner_shown_at: -10.0,
+            last_banner_key: String::new(),
             search_query: String::new(),
             search_expanded: false,
             protocol_filter: String::new(),
@@ -281,10 +289,12 @@ impl ChampyApp {
     fn render_nav(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         p: &M3Palette,
         lang: UiLanguage,
         st: &SharedState,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         let ru = lang == UiLanguage::Ru;
         ui.vertical(|ui| {
@@ -313,37 +323,44 @@ impl ChampyApp {
             ];
             for (t, icon, label) in items {
                 let selected = self.tab == t;
-                let bg = if selected {
-                    if frosted.is_some() {
-                        p.nav_active.linear_multiply(0.92)
-                    } else {
-                        p.nav_active
-                    }
+                let sel_t = ctx.animate_bool_with_time(
+                    egui::Id::unique(("nav_sel", t as u8)),
+                    selected,
+                    0.20 * motion_scale,
+                );
+                let idle_bg = Color32::TRANSPARENT;
+                let active_bg = if frosted.is_some() {
+                    p.nav_active.linear_multiply(0.92)
                 } else {
-                    Color32::TRANSPARENT
+                    p.nav_active
                 };
-                let fg = if selected { p.on_surface } else { p.on_surface_muted };
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+                let press_s = if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+                let draw_rect = Rect::from_center_size(rect.center(), rect.size() * press_s);
+                let base_bg = theme::lerp_color(idle_bg, active_bg, sel_t);
                 let draw_bg = if resp.hovered() && !selected {
                     p.surface_low.linear_multiply(if frosted.is_some() { 0.65 } else { 1.0 })
                 } else {
-                    bg
+                    base_bg
                 };
-                ui.painter().rect_filled(rect, CornerRadius::same(21), draw_bg);
+                let fg = theme::lerp_color(p.on_surface_muted, p.on_surface, sel_t);
+                let icon_col = theme::lerp_color(p.on_surface_muted, p.primary, sel_t);
+                ui.painter().rect_filled(draw_rect, CornerRadius::same(21), draw_bg);
                 let icon_rect = Rect::from_center_size(
-                    pos2(rect.left() + 22.0, rect.center().y),
+                    pos2(draw_rect.left() + 22.0, draw_rect.center().y),
                     Vec2::splat(17.0),
                 );
-                icons::paint(ui.painter(), icon_rect, icon, if selected { p.primary } else { fg });
+                icons::paint(ui.painter(), icon_rect, icon, icon_col);
                 ui.painter().text(
-                    pos2(rect.left() + 40.0, rect.center().y),
+                    pos2(draw_rect.left() + 40.0, draw_rect.center().y),
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(13.5),
                     fg,
                 );
-                if resp.clicked() {
+                if resp.clicked() && self.tab != t {
                     self.tab = t;
+                    self.tab_changed_at = ctx.input(|i| i.time);
                 }
                 ui.add_space(2.0);
             }
@@ -419,6 +436,7 @@ impl ChampyApp {
         p: &M3Palette,
         st: &SharedState,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         let ru = st.settings.ui.language == UiLanguage::Ru;
         let up = st.tunnel_state == TunnelState::Up;
@@ -569,12 +587,14 @@ impl ChampyApp {
                             ctx,
                             &mut app.flag_cache,
                             flag_style,
+                            "home_hero",
                             cc.as_deref(),
                             up,
                             48.0,
                             p.primary,
                             p.surface_high,
                             p.on_surface,
+                            motion_scale,
                         );
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
@@ -583,11 +603,14 @@ impl ChampyApp {
                                 .unwrap_or_else(|| if ru { "Вручную →".to_string() } else { "Manual →".to_string() });
                             ui.label(RichText::new(src_name).size(12.0).color(p.on_surface_muted));
                             if let Some(prof) = selected_profile {
-                                ui.label(
-                                    RichText::new(&prof.remarks)
-                                        .size(16.5)
-                                        .strong()
-                                        .color(p.on_surface),
+                                flags::render_remark_with_emojis(
+                                    ui,
+                                    ctx,
+                                    &mut app.flag_cache,
+                                    &prof.remarks,
+                                    16.5,
+                                    true,
+                                    p.on_surface,
                                 );
                             } else {
                                 ui.label(
@@ -606,12 +629,13 @@ impl ChampyApp {
                 });
                 if card_resp.response.interact(Sense::click()).clicked() {
                     app.tab = Tab::Servers;
+                    app.tab_changed_at = ctx.input(|i| i.time);
                 }
 
                 ui.add_space(14.0);
 
                 // Signature Chumpy wide pill connect button:
-                // - Disconnected: dark translucent pill with flat horizontal rounded bar!
+                // - Disconnected: dark translucent pill with flat horizontal bar + hover/press response!
                 // - Connecting/Connected: `primary` pill with smooth animated sine wave!
                 let clicked = draw_wavy_connect_button(
                     ui,
@@ -621,7 +645,7 @@ impl ChampyApp {
                     st.tunnel_state,
                     busy,
                     ru,
-                    st.settings.ui.slow_animations,
+                    motion_scale,
                 );
                 if clicked && !busy {
                     app.backend.send(BackendCmd::ToggleConnect);
@@ -766,6 +790,7 @@ impl ChampyApp {
         p: &M3Palette,
         st: &SharedState,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         let ru = st.settings.ui.language == UiLanguage::Ru;
         let unmerged = st.settings.connection.unmerge_configs;
@@ -806,17 +831,37 @@ impl ChampyApp {
                         self.show_import_modal = true;
                     }
                     let can_refresh = !unmerged && selected_sub_id != STANDALONE_SUBSCRIPTION_ID;
-                    if icon_square_btn(
-                        ui,
+                    let is_refreshing = st.refreshing_sub_id.as_deref() == Some(selected_sub_id.as_str()) || st.is_pinging;
+                    let (rrect, rresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    let rps = if rresp.is_pointer_button_down_on() { 0.92 } else { 1.0 };
+                    let rdraw = Rect::from_center_size(rrect.center(), rrect.size() * rps);
+                    let rbg = if rresp.hovered() && can_refresh {
+                        p.selected_row_hover
+                    } else if can_refresh {
+                        p.selected_row
+                    } else {
+                        p.surface_high
+                    };
+                    let rfg = if can_refresh { p.primary } else { p.on_surface_subtle };
+                    ui.painter().rect_filled(rdraw, CornerRadius::same(12), rbg);
+                    let spin_angle = if is_refreshing {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                        (ctx.input(|i| i.time) as f32) * (std::f32::consts::TAU / (0.9 * motion_scale))
+                    } else {
+                        0.0
+                    };
+                    icons::paint_rotated(
+                        ui.painter(),
+                        Rect::from_center_size(rdraw.center(), Vec2::splat(18.0)),
                         Icon::Refresh,
-                        if can_refresh { p.selected_row } else { p.surface_high },
-                        p.selected_row_hover,
-                        if can_refresh { p.primary } else { p.on_surface_subtle },
-                        36.0,
-                        if ru { "Обновить подписку" } else { "Refresh subscription" },
-                    )
-                    .clicked()
+                        rfg,
+                        spin_angle,
+                    );
+                    if rresp
+                        .on_hover_text(if ru { "Обновить подписку" } else { "Refresh subscription" })
+                        .clicked()
                         && can_refresh
+                        && st.refreshing_sub_id.is_none()
                     {
                         self.backend.send(BackendCmd::RefreshSubscription(selected_sub_id.clone()));
                     }
@@ -1123,19 +1168,21 @@ impl ChampyApp {
                 for idx in range {
                     let prof = &visible[idx];
                     let is_sel = selected_id.as_deref() == Some(prof.id.as_str());
+                    let sel_t = ctx.animate_bool_with_time(
+                        egui::Id::unique(("srv_sel_morph", prof.id.as_str())),
+                        is_sel,
+                        0.22 * motion_scale,
+                    );
                     let is_first = idx == 0;
                     let is_last = idx + 1 == count;
-                    let radius = if is_sel {
-                        CornerRadius::same(22)
-                    } else {
-                        CornerRadius {
-                            nw: if is_first { 24 } else { 6 },
-                            ne: if is_first { 24 } else { 6 },
-                            sw: if is_last { 24 } else { 6 },
-                            se: if is_last { 24 } else { 6 },
-                        }
+                    let lerp_r = |a: f32, b: f32| (a + (b - a) * sel_t).round() as u8;
+                    let radius = CornerRadius {
+                        nw: lerp_r(if is_first { 24.0 } else { 6.0 }, 22.0),
+                        ne: lerp_r(if is_first { 24.0 } else { 6.0 }, 22.0),
+                        sw: lerp_r(if is_last { 24.0 } else { 6.0 }, 22.0),
+                        se: lerp_r(if is_last { 24.0 } else { 6.0 }, 22.0),
                     };
-                    let bg = if is_sel { p.selected_row } else { card_fill };
+                    let bg = theme::lerp_color(card_fill, p.selected_row, sel_t);
                     let fg = p.on_surface;
                     let sub_fg = if is_sel { p.on_surface.linear_multiply(0.82) } else { p.on_surface_muted };
                     let cc = extract_country_code(&prof.remarks);
@@ -1148,7 +1195,7 @@ impl ChampyApp {
                         bg,
                         radius,
                         egui::Margin::symmetric(14, 9),
-                        if is_sel { None } else { frosted },
+                        if sel_t > 0.5 { None } else { frosted },
                         |ui| {
                             ui.set_min_height(row_height - 22.0);
                             ui.horizontal(|ui| {
@@ -1157,17 +1204,27 @@ impl ChampyApp {
                                     ctx,
                                     &mut self.flag_cache,
                                     flag_style,
+                                    &prof.id,
                                     cc.as_deref(),
                                     is_sel,
                                     42.0,
                                     p.primary,
                                     p.surface_high,
                                     p.on_surface,
+                                    motion_scale,
                                 );
                                 ui.add_space(6.0);
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&prof.remarks).size(14.0).strong().color(fg));
+                                        flags::render_remark_with_emojis(
+                                            ui,
+                                            ctx,
+                                            &mut self.flag_cache,
+                                            &prof.remarks,
+                                            14.0,
+                                            true,
+                                            fg,
+                                        );
                                         if unmerged {
                                             let badge = sub_names
                                                 .get(prof.subscription_id.as_deref().unwrap_or(STANDALONE_SUBSCRIPTION_ID))
@@ -1389,6 +1446,7 @@ impl ChampyApp {
         p: &M3Palette,
         st: &SharedState,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         let ru = st.settings.ui.language == UiLanguage::Ru;
         let card_fill = if frosted.is_some() { p.card_glass } else { p.surface };
@@ -1420,28 +1478,38 @@ impl ChampyApp {
                         FontId::proportional(13.0),
                         fg,
                     );
-                    if resp.clicked() {
+                    if resp.clicked() && self.settings_sub != sub {
                         self.settings_sub = sub;
+                        self.settings_sub_changed_at = ctx.input(|i| i.time);
                     }
                 }
             });
         });
 
         ui.add_space(12.0);
+        let sub_t = (((ctx.input(|i| i.time) - self.settings_sub_changed_at) / (0.19 * motion_scale as f64)) as f32).clamp(0.0, 1.0);
+        if sub_t < 1.0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let sub_ease = 1.0 - (1.0 - sub_t).powi(3);
         let mut s = st.settings.clone();
         let mut changed = false;
 
-        match self.settings_sub {
-            SettingsSubTab::Appearance => {
-                self.render_settings_appearance(ui, p, &mut s, &mut changed, ru, card_fill, frosted);
+        ui.scope(|ui| {
+            ui.set_opacity(sub_t.powf(0.75));
+            ui.add_space((1.0 - sub_ease) * 10.0);
+            match self.settings_sub {
+                SettingsSubTab::Appearance => {
+                    self.render_settings_appearance(ui, p, &mut s, &mut changed, ru, card_fill, frosted);
+                }
+                SettingsSubTab::Connection => {
+                    self.render_settings_connection(ui, ctx, p, st, &mut s, &mut changed, ru, card_fill, frosted, motion_scale);
+                }
+                SettingsSubTab::About => {
+                    self.render_settings_about(ui, ctx, p, st, &mut s, &mut changed, ru, card_fill, frosted);
+                }
             }
-            SettingsSubTab::Connection => {
-                self.render_settings_connection(ui, p, st, &mut s, &mut changed, ru, card_fill, frosted);
-            }
-            SettingsSubTab::About => {
-                self.render_settings_about(ui, ctx, p, st, &mut s, &mut changed, ru, card_fill, frosted);
-            }
-        }
+        });
 
         if changed {
             self.backend.send(BackendCmd::SaveSettings(s));
@@ -1724,6 +1792,7 @@ impl ChampyApp {
     fn render_settings_connection(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         p: &M3Palette,
         st: &SharedState,
         s: &mut AppSettings,
@@ -1731,6 +1800,7 @@ impl ChampyApp {
         ru: bool,
         card_fill: Color32,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         if !self.ports_synced {
             self.http_port_buf = s.connection.http_port.to_string();
@@ -1940,7 +2010,7 @@ impl ChampyApp {
             ui.add_space(14.0);
 
             // Spoofer (Happ / INCY / Off) with real Windows device identity & Reset-to-PC!
-            self.render_spoofer_section(ui, p, s, changed, ru, card_fill, frosted);
+            self.render_spoofer_section(ui, ctx, p, s, changed, ru, card_fill, frosted, motion_scale);
 
             ui.add_space(14.0);
 
@@ -2139,12 +2209,14 @@ impl ChampyApp {
     fn render_spoofer_section(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         p: &M3Palette,
         s: &mut AppSettings,
         changed: &mut bool,
         ru: bool,
         card_fill: Color32,
         frosted: Option<&FrostedBg>,
+        motion_scale: f32,
     ) {
         let mode = s.connection.spoof.mode;
         let subtitle = match mode {
@@ -2198,8 +2270,18 @@ impl ChampyApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::hover());
                         ui.painter().rect_filled(r, CornerRadius::same(11), p.surface_high);
-                        let icon = if self.spoof_expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-                        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, p.on_surface_muted);
+                        let rot_t = ctx.animate_bool_with_time(
+                            egui::Id::unique("spoof_chevron_rot"),
+                            self.spoof_expanded,
+                            0.22 * motion_scale,
+                        );
+                        icons::paint_rotated(
+                            ui.painter(),
+                            Rect::from_center_size(r.center(), Vec2::splat(16.0)),
+                            Icon::ChevronRight,
+                            p.on_surface_muted,
+                            rot_t * std::f32::consts::FRAC_PI_2,
+                        );
                     });
                 });
             });
@@ -2210,9 +2292,17 @@ impl ChampyApp {
                 }
             }
 
-            if !self.spoof_expanded {
+            let open_t = ctx.animate_bool_with_time(
+                egui::Id::unique("spoof_drawer_fade"),
+                self.spoof_expanded,
+                0.22 * motion_scale,
+            );
+            if open_t <= 0.02 {
                 return;
             }
+            ui.scope(|ui| {
+                ui.set_opacity(open_t);
+                ui.spacing_mut().item_spacing.y = 3.0;
 
             seg_toggle_row(
                 ui,
@@ -2350,6 +2440,7 @@ impl ChampyApp {
                     }
                 });
             }
+            });
         });
     }
 
@@ -2411,7 +2502,7 @@ impl ChampyApp {
             });
     }
 
-    fn render_mini_widget(&mut self, ctx: &egui::Context, p: &M3Palette, st: &SharedState) {
+    fn render_mini_widget(&mut self, ctx: &egui::Context, p: &M3Palette, st: &SharedState, motion_scale: f32) {
         let ru = st.settings.ui.language == UiLanguage::Ru;
         let flag_style = st.settings.ui.flag_style;
         let mut builder = ViewportBuilder::default()
@@ -2455,20 +2546,29 @@ impl ChampyApp {
                             &wctx,
                             &mut self.flag_cache,
                             flag_style,
+                            "widget_hero",
                             cc.as_deref(),
                             up,
                             36.0,
                             p.primary,
                             p.surface_high,
                             p.on_surface,
+                            motion_scale,
                         );
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(prof.map(|pr| pr.remarks.as_str()).unwrap_or("Chumpy"))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(p.on_surface),
-                            );
+                            if let Some(pr) = prof {
+                                flags::render_remark_with_emojis(
+                                    ui,
+                                    &wctx,
+                                    &mut self.flag_cache,
+                                    &pr.remarks,
+                                    13.0,
+                                    true,
+                                    p.on_surface,
+                                );
+                            } else {
+                                ui.label(RichText::new("Chumpy").size(13.0).strong().color(p.on_surface));
+                            }
                             let (dot_txt, dot_col) = match st.tunnel_state {
                                 TunnelState::Up => ("● UP", p.ping_good),
                                 TunnelState::Connecting | TunnelState::Disconnecting => ("● …", p.ping_mid),
@@ -2594,6 +2694,8 @@ impl eframe::App for ChampyApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(66));
         }
 
+        let motion_scale = if snap.settings.ui.slow_animations { 2.0 } else { 1.0 };
+
         if self.show_main_window {
             let full_rect = ui.max_rect();
             let frosted_opt = self.paint_global_backdrop(&ctx, full_rect, &palette, snap.settings.ui.wallpaper_scrim);
@@ -2626,8 +2728,31 @@ impl eframe::App for ChampyApp {
                         paint_rounded_blurred_image(ui.painter(), ui.max_rect().expand2(vec2(14.0, 16.0)), CornerRadius::ZERO, fg);
                         ui.painter().rect_filled(ui.max_rect().expand2(vec2(14.0, 16.0)), CornerRadius::ZERO, sidebar_fill);
                     }
-                    self.render_nav(ui, &palette, snap.settings.ui.language, &snap, frosted);
+                    self.render_nav(ui, &ctx, &palette, snap.settings.ui.language, &snap, frosted, motion_scale);
                 });
+
+            let now_t = ctx.input(|i| i.time);
+            let banner_key = format!(
+                "{}|{}",
+                snap.error_banner.as_deref().unwrap_or(""),
+                snap.status_toast.as_deref().unwrap_or("")
+            );
+            if banner_key != self.last_banner_key {
+                self.last_banner_key = banner_key.clone();
+                if banner_key != "|" {
+                    self.banner_shown_at = now_t;
+                }
+            }
+            let banner_t = (((now_t - self.banner_shown_at) / (0.22 * motion_scale as f64)) as f32).clamp(0.0, 1.0);
+            if banner_key != "|" && banner_t < 1.0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+
+            let tab_t = (((now_t - self.tab_changed_at) / (0.21 * motion_scale as f64)) as f32).clamp(0.0, 1.0);
+            if tab_t < 1.0 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            let tab_ease = 1.0 - (1.0 - tab_t).powi(3);
 
             egui::CentralPanel::default()
                 .frame(
@@ -2638,36 +2763,48 @@ impl eframe::App for ChampyApp {
                 )
                 .show(ui, |ui| {
                     if let Some(err) = snap.error_banner.clone() {
-                        p_banner(ui, palette.ping_bad, err, || {
-                            if let Ok(mut g) = self.backend.shared.lock() {
-                                g.error_banner = None;
-                            }
+                        ui.scope(|ui| {
+                            ui.set_opacity(banner_t);
+                            p_banner(ui, palette.ping_bad, err, || {
+                                if let Ok(mut g) = self.backend.shared.lock() {
+                                    g.error_banner = None;
+                                }
+                            });
                         });
                         ui.add_space(8.0);
                     }
                     if let Some(toast) = snap.status_toast.clone() {
-                        p_banner(ui, palette.ping_good, toast, || {
-                            if let Ok(mut g) = self.backend.shared.lock() {
-                                g.status_toast = None;
-                            }
+                        ui.scope(|ui| {
+                            ui.set_opacity(banner_t);
+                            p_banner(ui, palette.ping_good, toast, || {
+                                if let Ok(mut g) = self.backend.shared.lock() {
+                                    g.status_toast = None;
+                                }
+                            });
                         });
                         ui.add_space(8.0);
                     }
 
-                    match self.tab {
-                        Tab::Home => self.render_home(ui, &ctx, &palette, &snap, frosted),
-                        Tab::Servers => self.render_servers(ui, &ctx, &palette, &snap, frosted),
-                        Tab::Routing => self.render_routing(ui, &palette, &snap, frosted),
-                        Tab::Stats => stats::render_stats_tab(
-                            ui,
-                            &palette,
-                            &snap,
-                            frosted,
-                            &mut self.logs_expanded,
-                            &mut self.show_config_json,
-                        ),
-                        Tab::Settings => self.render_settings(ui, &ctx, &palette, &snap, frosted),
-                    }
+                    ui.scope(|ui| {
+                        ui.set_opacity(tab_t.powf(0.75));
+                        ui.add_space((1.0 - tab_ease) * 14.0);
+                        match self.tab {
+                            Tab::Home => self.render_home(ui, &ctx, &palette, &snap, frosted, motion_scale),
+                            Tab::Servers => self.render_servers(ui, &ctx, &palette, &snap, frosted, motion_scale),
+                            Tab::Routing => self.render_routing(ui, &palette, &snap, frosted),
+                            Tab::Stats => stats::render_stats_tab(
+                                ui,
+                                &ctx,
+                                &palette,
+                                &snap,
+                                frosted,
+                                &mut self.logs_expanded,
+                                &mut self.show_config_json,
+                                motion_scale,
+                            ),
+                            Tab::Settings => self.render_settings(ui, &ctx, &palette, &snap, frosted, motion_scale),
+                        }
+                    });
                 });
 
             if self.show_import_modal {
@@ -2676,14 +2813,15 @@ impl eframe::App for ChampyApp {
         }
 
         if widget_on && !self.quitting {
-            self.render_mini_widget(&ctx, &palette, &snap);
+            self.render_mini_widget(&ctx, &palette, &snap, motion_scale);
         }
     }
 }
 
 /// Signature Chumpy wide pill connect button (`height: 74px`):
-/// - Disconnected: dark translucent pill with a **flat horizontal rounded bar** inside (matching Chumpy!).
-/// - Connecting / Connected: warm `primary` lime-olive pill with smooth animated sine wave.
+/// - Disconnected: dark translucent pill with flat horizontal bar that expands & glows on hover!
+/// - Connecting: morphs border-radius (37→28) with fast flowing sine wave.
+/// - Connected: warm `primary` lime-olive pill with smooth continuous sine wave.
 #[allow(clippy::too_many_arguments)]
 fn draw_wavy_connect_button(
     ui: &mut egui::Ui,
@@ -2693,29 +2831,42 @@ fn draw_wavy_connect_button(
     state: TunnelState,
     disabled: bool,
     ru: bool,
-    slow: bool,
+    motion_scale: f32,
 ) -> bool {
     let is_active = matches!(state, TunnelState::Up | TunnelState::Connecting);
     let anim_t = ctx.animate_bool_with_time(
         egui::Id::unique("chumpy_wave_active"),
         is_active,
-        if slow { 0.45 } else { 0.24 },
+        0.26 * motion_scale,
+    );
+    let morph_t = ctx.animate_bool_with_time(
+        egui::Id::unique("chumpy_wave_connecting"),
+        state == TunnelState::Connecting,
+        0.24 * motion_scale,
     );
 
     let size = Vec2::new(ui.available_width(), 74.0);
     let (rect, resp) = ui.allocate_exact_size(size, if disabled { Sense::hover() } else { Sense::click() });
-    let press_scale = if resp.is_pointer_button_down_on() && !disabled { 0.985 } else { 1.0 };
+    let hover_t = ctx.animate_bool_with_time(
+        egui::Id::unique("chumpy_connect_hover"),
+        resp.hovered() && !disabled,
+        0.16 * motion_scale,
+    );
+    let press_scale = if resp.is_pointer_button_down_on() && !disabled {
+        0.975
+    } else {
+        1.0 + 0.008 * hover_t
+    };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * press_scale);
 
-    let radius = match state {
-        TunnelState::Connecting => CornerRadius::same(28),
-        _ => CornerRadius::same(37),
-    };
+    let radius_val = (37.0 - 9.0 * morph_t).round() as u8;
+    let radius = CornerRadius::same(radius_val);
     let idle_fill_base = if frosted.is_some() { p.card_glass } else { p.surface_high };
-    let idle_bg = if resp.hovered() && !disabled { p.surface_highest } else { idle_fill_base };
-    let active_bg = if resp.hovered() && !disabled { p.primary_hover } else { p.primary };
+    let idle_bg = theme::lerp_color(idle_fill_base, p.surface_highest, hover_t);
+    let active_bg = theme::lerp_color(p.primary, p.primary_hover, hover_t);
     let bg = theme::lerp_color(idle_bg, active_bg, anim_t);
-    let fg = theme::lerp_color(p.on_surface_subtle, p.on_primary, anim_t);
+    let idle_fg = theme::lerp_color(p.on_surface_subtle, p.on_surface_muted, hover_t);
+    let fg = theme::lerp_color(idle_fg, p.on_primary, anim_t);
 
     let painter = ui.painter();
     if anim_t < 0.95 {
@@ -2725,18 +2876,28 @@ fn draw_wavy_connect_button(
     }
     painter.rect_filled(draw_rect, radius, bg);
 
-    // Smooth morph between flat horizontal bar (amp=0 when disconnected) and flowing sine wave (when active)!
-    let wave_rect = draw_rect.shrink2(vec2(26.0, 0.0));
+    // Smooth morph between flat horizontal bar (hover expands width!) and flowing sine wave!
+    let pad_x = 34.0 - 12.0 * hover_t - 8.0 * anim_t;
+    let wave_rect = draw_rect.shrink2(vec2(pad_x.max(18.0), 0.0));
     let period = 48.0_f32;
-    let speed = if state == TunnelState::Connecting { 48.0 / 0.85 } else { 48.0 / 2.4 };
+    let speed = if state == TunnelState::Connecting {
+        48.0 / (0.75 * motion_scale)
+    } else {
+        48.0 / (2.2 * motion_scale)
+    };
     let phase = (ctx.input(|i| i.time) as f32 * speed) % period;
     let amp = 7.5 * anim_t;
-    let stroke_w = 4.6_f32;
+    let stroke_w = 4.6 + 0.5 * hover_t;
     let cy = draw_rect.center().y;
     let steps = ((wave_rect.width() / 3.0).ceil() as usize).max(20);
 
     if anim_t <= 0.01 {
-        // Pure flat rounded horizontal line matching Chumpy's disconnected state!
+        if hover_t > 0.02 {
+            painter.line_segment(
+                [pos2(wave_rect.left(), cy), pos2(wave_rect.right(), cy)],
+                Stroke::new(stroke_w + 5.0, p.primary.linear_multiply(0.16 * hover_t)),
+            );
+        }
         painter.line_segment(
             [pos2(wave_rect.left(), cy), pos2(wave_rect.right(), cy)],
             Stroke::new(stroke_w, fg),
@@ -2892,16 +3053,19 @@ fn toggle_icon_btn(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 36.0), Sense::click());
-    let bg = if active {
-        if resp.hovered() { p.primary_hover } else { p.primary }
-    } else if resp.hovered() {
-        p.surface_highest
-    } else {
-        p.surface_high
-    };
-    let fg = if active { p.on_primary } else { p.on_surface_muted };
-    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(17.0)), icon, fg);
+    let on_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique(("toggle_btn", tooltip, rect.min.x as i32, rect.min.y as i32)),
+        active,
+        0.18,
+    );
+    let ps = if resp.is_pointer_button_down_on() { 0.92 } else { 1.0 };
+    let drect = Rect::from_center_size(rect.center(), rect.size() * ps);
+    let off_bg = if resp.hovered() { p.surface_highest } else { p.surface_high };
+    let on_bg = if resp.hovered() { p.primary_hover } else { p.primary };
+    let bg = theme::lerp_color(off_bg, on_bg, on_t);
+    let fg = theme::lerp_color(p.on_surface_muted, p.on_primary, on_t);
+    ui.painter().rect_filled(drect, CornerRadius::same(12), bg);
+    icons::paint(ui.painter(), Rect::from_center_size(drect.center(), Vec2::splat(17.0)), icon, fg);
     resp.on_hover_text(tooltip)
 }
 
@@ -3028,12 +3192,14 @@ pub fn icon_square_btn(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    let ps = if resp.is_pointer_button_down_on() { 0.92 } else { 1.0 };
+    let drect = Rect::from_center_size(rect.center(), rect.size() * ps);
     let fill = if resp.hovered() { hover_bg } else { bg };
     if fill.a() > 0 {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same((side * 0.34).round() as u8), fill);
+            .rect_filled(drect, CornerRadius::same((side * 0.34).round() as u8), fill);
     }
-    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(side * 0.50));
+    let icon_rect = Rect::from_center_size(drect.center(), Vec2::splat(side * 0.50));
     icons::paint(ui.painter(), icon_rect, icon, fg);
     resp.on_hover_text(tooltip)
 }
@@ -3161,14 +3327,14 @@ fn profile_dropdown(
 ) {
     let label = target
         .as_deref()
-        .and_then(|pid| profiles.iter().find(|p| p.id == pid).map(|p| p.remarks.as_str()))
-        .unwrap_or(if ru { "Не задано" } else { "Unset" });
+        .and_then(|pid| profiles.iter().find(|p| p.id == pid).map(|p| strip_flags_from_remarks(&p.remarks)))
+        .unwrap_or_else(|| if ru { "Не задано".to_string() } else { "Unset".to_string() });
     egui::ComboBox::from_id_salt(id).selected_text(label).show_ui(ui, |ui| {
         if ui.selectable_value(target, None, if ru { "Не задано" } else { "Unset" }).changed() {
             *changed = true;
         }
         for pr in profiles {
-            if ui.selectable_value(target, Some(pr.id.clone()), &pr.remarks).changed() {
+            if ui.selectable_value(target, Some(pr.id.clone()), strip_flags_from_remarks(&pr.remarks)).changed() {
                 *changed = true;
             }
         }

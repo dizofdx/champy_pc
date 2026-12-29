@@ -11,11 +11,13 @@ const WINDOW_MS: i64 = 15 * 60_000;
 
 pub fn render_stats_tab(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     p: &M3Palette,
     st: &SharedState,
     frosted: Option<&FrostedBg>,
     logs_expanded: &mut bool,
     show_config_json: &mut bool,
+    motion_scale: f32,
 ) {
     let ru = st.settings.ui.language == UiLanguage::Ru;
     let card_fill = if frosted.is_some() { p.card_glass } else { p.surface };
@@ -305,21 +307,24 @@ pub fn render_stats_tab(
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let icon = if *logs_expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    };
-                    if icon_square_btn(
-                        ui,
-                        icon,
-                        p.surface_high,
-                        p.surface_highest,
+                    let chev_t = ctx.animate_bool_with_time(
+                        egui::Id::unique("logs_chevron_rot"),
+                        *logs_expanded,
+                        0.22 * motion_scale,
+                    );
+                    let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    let cbg = if cresp.hovered() { p.surface_highest } else { p.surface_high };
+                    ui.painter().rect_filled(cr, CornerRadius::same(12), cbg);
+                    icons::paint_rotated(
+                        ui.painter(),
+                        Rect::from_center_size(cr.center(), Vec2::splat(16.0)),
+                        Icon::ChevronRight,
                         p.on_surface_muted,
-                        34.0,
-                        if ru { "Свернуть / развернуть" } else { "Toggle logs" },
-                    )
-                    .clicked()
+                        chev_t * std::f32::consts::FRAC_PI_2,
+                    );
+                    if cresp
+                        .on_hover_text(if ru { "Свернуть / развернуть" } else { "Toggle logs" })
+                        .clicked()
                     {
                         *logs_expanded = !*logs_expanded;
                     }
@@ -344,8 +349,15 @@ pub fn render_stats_tab(
                 *logs_expanded = !*logs_expanded;
             }
 
-            if *logs_expanded {
-                ui.add_space(10.0);
+            let open_t = ctx.animate_bool_with_time(
+                egui::Id::unique("logs_drawer_fade"),
+                *logs_expanded,
+                0.22 * motion_scale,
+            );
+            if open_t > 0.02 {
+                ui.add_space(10.0 * open_t);
+                ui.scope(|ui| {
+                    ui.set_opacity(open_t);
                 egui::ScrollArea::vertical()
                     .id_salt("core_logs_scroll")
                     .max_height(260.0)
@@ -406,6 +418,7 @@ pub fn render_stats_tab(
                             });
                     }
                 }
+                });
             }
         });
 

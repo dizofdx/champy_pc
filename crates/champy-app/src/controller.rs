@@ -79,6 +79,7 @@ pub struct SharedState {
     pub error_banner: Option<String>,
     pub status_toast: Option<String>,
     pub is_pinging: bool,
+    pub refreshing_sub_id: Option<String>,
     pub pinging_ids: Vec<String>,
     pub windows_dark: bool,
     pub windows_accent: Option<[u8; 3]>,
@@ -167,6 +168,7 @@ impl BackendHandle {
             error_banner: None,
             status_toast: None,
             is_pinging: false,
+            refreshing_sub_id: None,
             pinging_ids: Vec::new(),
             windows_dark: is_windows_dark_mode(),
             windows_accent: read_windows_accent_rgb(),
@@ -473,6 +475,10 @@ async fn worker_loop(
                         let sub_opt = repo.list_subscriptions().ok().and_then(|v| v.into_iter().find(|s| s.id == sub_id));
                         if let Some(mut sub) = sub_opt {
                             let plain_url = unprotect_string(&sub.url);
+                            if let Ok(mut s) = shared.lock() {
+                                s.refreshing_sub_id = Some(sub_id.clone());
+                            }
+                            ctx.request_repaint();
                             push_log(format!("[sub] Refreshing {} ({})", redact_url(&plain_url), spoof.log_summary()));
                             match fetch_subscription(&plain_url, &spoof, 0, &push_log).await {
                                 Ok((meta, parsed)) => {
@@ -500,6 +506,9 @@ async fn worker_loop(
                                         s.error_banner = Some(e);
                                     }
                                 }
+                            }
+                            if let Ok(mut s) = shared.lock() {
+                                s.refreshing_sub_id = None;
                             }
                         }
                         ctx.request_repaint();
@@ -1040,7 +1049,8 @@ fn add_daily_bucket(week: &mut Vec<DailyTrafficBucket>, today: i64, rx: u64, tx:
 fn read_xray_version(asset_dir: &Path) -> String {
     let p = asset_dir.join("asset-hashes.json");
     if let Ok(raw) = std::fs::read_to_string(p) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        let clean = raw.trim_start_matches('\u{FEFF}').trim();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
             for key in ["xray_version", "xrayVersion", "version"] {
                 if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
                     if !s.trim().is_empty() {
